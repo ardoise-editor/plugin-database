@@ -16,6 +16,7 @@ mod editor;
 #[allow(dead_code)]
 mod encoding;
 mod fsutil;
+mod settings;
 mod ssh_trust;
 mod task;
 mod text_editor;

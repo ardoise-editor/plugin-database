@@ -435,5 +435,6 @@
   "db.color_purple": "purple",
   "db.env_import": "Fill from a .env file…",
   "db.env_none": "No data source in this file (DATABASE_URL, or DB_HOST and the like).",
-  "db.seed": "Make test data…"
+  "db.seed": "Make test data…",
+  "db.settings_not_saved": "The settings could not be saved"
 }
