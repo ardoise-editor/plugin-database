@@ -46,10 +46,14 @@ pub const DEFAULT_PAGE_SIZE: u64 = 500;
 pub const PAGE_SIZES: [u64; 6] = [50, 100, 200, 500, 1000, 5000];
 
 /// Longest wait for the driver to answer (a tunnel takes a while to come up).
-const CALL_TIMEOUT: Duration = Duration::from_secs(45);
+fn call_timeout() -> Duration {
+    Duration::from_secs(crate::settings::value(0))
+}
 /// What a table page, an edit or an export may take when the connection sets
 /// no query timeout: nothing waits for ever (the browse session is shared).
-const BROWSE_TIMEOUT: Duration = Duration::from_secs(600);
+fn browse_timeout() -> Duration {
+    Duration::from_secs(crate::settings::value(1) * 60)
+}
 /// The most the app reads of one answer of a driver: a page of huge values
 /// would otherwise be held whole, by the driver and then here.
 const MAX_ANSWER: u64 = 256 * 1024 * 1024;
@@ -1283,15 +1287,15 @@ fn wait_limit(request: &protocol::Request) -> Option<Duration> {
     // server stops it), the rest does not wait for long.
     match request.op.as_str() {
         "rows" | "count" | "apply" | "export" if request.target.query_timeout == 0 => {
-            Some(BROWSE_TIMEOUT)
+            Some(browse_timeout())
         }
         "query" | "rows" | "count" | "apply" | "export" | "import" | "dump" | "restore" => {
             match request.target.query_timeout {
                 0 => None,
-                seconds => Some(Duration::from_secs(seconds) + CALL_TIMEOUT),
+                seconds => Some(Duration::from_secs(seconds) + call_timeout()),
             }
         }
-        _ => Some(CALL_TIMEOUT),
+        _ => Some(call_timeout()),
     }
 }
 
@@ -3138,16 +3142,19 @@ mod tests {
 
     #[test]
     fn table_pages_and_edits_never_wait_for_ever() {
+        let _one = crate::settings::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for op in ["rows", "count", "apply", "export"] {
             let mut request = protocol::Request {
                 op: op.to_string(),
                 ..Default::default()
             };
-            assert_eq!(wait_limit(&request), Some(BROWSE_TIMEOUT), "{op}");
+            assert_eq!(wait_limit(&request), Some(browse_timeout()), "{op}");
             request.target.query_timeout = 10;
             assert_eq!(
                 wait_limit(&request),
-                Some(Duration::from_secs(10) + CALL_TIMEOUT)
+                Some(Duration::from_secs(10) + call_timeout())
             );
         }
         // The console's statements wait as long as the user lets them.

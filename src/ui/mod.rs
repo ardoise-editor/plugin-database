@@ -583,9 +583,21 @@ fn window_of(id: &str) -> Option<Window> {
 
 struct DbPlugin {
     shared: Option<Shared>,
+    /// The page of Preferences › Plugins › Database.
+    page: crate::settings::Page,
 }
 
+const SETTINGS: &str = "settings";
+
 impl DbPlugin {
+    /// What the page changed is kept.
+    fn keep_settings(&mut self, host: &Host) {
+        let dir = crate::fsutil::data_dir().unwrap_or_default();
+        if self.page.keep(&dir).is_err() {
+            host.error(t!("db.settings_not_saved"));
+        }
+    }
+
     fn shared(&self) -> Shared {
         self.shared.clone().expect("initialized")
     }
@@ -595,6 +607,8 @@ impl Plugin for DbPlugin {
     fn initialize(&mut self, host: &Host, params: &InitializeParams) {
         rust_i18n::set_locale(&params.settings.locale);
         crate::fsutil::set_data_dir(params.data_dir.clone());
+        self.page.french = params.settings.locale.starts_with("fr");
+        self.page.load(&params.data_dir);
         crate::editor::set_host(host.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -641,7 +655,41 @@ impl Plugin for DbPlugin {
         }
     }
 
-    fn panel_opened(&mut self, _: &Host, panel: &str) {
+    fn settings_mode(&mut self, host: &Host, draft: bool) {
+        self.page.waits = draft;
+        if draft {
+            host.settings_pending(SETTINGS, self.page.pending());
+        }
+    }
+
+    fn settings_apply(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.keep_settings(host);
+            host.settings_pending(SETTINGS, 0);
+        }
+    }
+
+    fn settings_cancel(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.page.cancel();
+            host.settings_pending(SETTINGS, 0);
+            host.render(SETTINGS, self.page.view());
+        }
+    }
+
+    fn settings_reset(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            self.page.reset();
+            host.settings_pending(SETTINGS, self.page.pending());
+            host.render(SETTINGS, self.page.view());
+        }
+    }
+
+    fn panel_opened(&mut self, host: &Host, panel: &str) {
+        if panel == SETTINGS {
+            host.render(SETTINGS, self.page.view());
+            return;
+        }
         let shared = self.shared();
         {
             let mut state = lock(&shared.state);
@@ -706,7 +754,21 @@ impl Plugin for DbPlugin {
         }
     }
 
-    fn ui_event(&mut self, _: &Host, event: &UiEvent) {
+    fn ui_event(&mut self, host: &Host, event: &UiEvent) {
+        if event.panel == SETTINGS {
+            if self
+                .page
+                .event(&event.action, event.text().unwrap_or_default())
+            {
+                if self.page.waits {
+                    host.settings_pending(SETTINGS, self.page.pending());
+                } else {
+                    self.keep_settings(host);
+                }
+                host.render(SETTINGS, self.page.view());
+            }
+            return;
+        }
         let shared = self.shared();
         let msg = {
             let state = lock(&shared.state);
@@ -742,8 +804,10 @@ impl Plugin for DbPlugin {
         shared.dispatch(Message::Db(msg));
     }
 
-    fn settings_changed(&mut self, _: &Host, settings: &Settings) {
+    fn settings_changed(&mut self, host: &Host, settings: &Settings) {
         rust_i18n::set_locale(&settings.locale);
+        self.page.french = settings.locale.starts_with("fr");
+        host.render(SETTINGS, self.page.view());
         let shared = self.shared();
         lock(&shared.state).dark = settings.dark;
         shared.render();
@@ -777,7 +841,10 @@ impl Plugin for DbPlugin {
 }
 
 pub fn run() {
-    if let Err(error) = run_plugin(DbPlugin { shared: None }) {
+    if let Err(error) = run_plugin(DbPlugin {
+        shared: None,
+        page: Default::default(),
+    }) {
         eprintln!("{error}");
         std::process::exit(1);
     }

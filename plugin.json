@@ -68,6 +68,11 @@
         },
         "icon": "\uf489",
         "location": "bottom"
+      },
+      {
+        "id": "settings",
+        "title": { "en": "Database", "fr": "Base de données" },
+        "location": "settings"
       }
     ]
   }
