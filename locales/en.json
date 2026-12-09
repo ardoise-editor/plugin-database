@@ -64,6 +64,7 @@
   "db.copy_database_hint": "the one of the data source",
   "db.copy_done": "Done: %{n} rows copied.",
   "db.copy_hint": "Copied: columns, primary keys, unique and check constraints, indexes, comments. Not copied: foreign keys, triggers, partitioning.",
+  "db.copy_other_system": "To another system, each type becomes its nearest one (a text, a date, a number…); a default or an index it cannot write is not copied.",
   "db.copy_insert": "Copy selection as INSERT",
   "db.copy_markdown": "Copy selection as Markdown",
   "db.copy_name": "Table name",

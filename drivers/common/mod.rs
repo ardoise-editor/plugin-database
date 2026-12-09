@@ -826,7 +826,7 @@ fn import(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
                     .iter()
                     .zip(&spec.mapping)
                     .map(|(value, m)| match value {
-                        Some(text) => engine.literal_for(&m.kind, text),
+                        Some(text) => engine.literal_for(&m.kind, &as_boolean(&m.kind, text)),
                         None => "NULL".to_string(),
                     })
                     .collect();
@@ -856,6 +856,20 @@ fn import(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
         return Err(message);
     }
     Ok(json!({ "imported": imported }))
+}
+
+/// A truth into a column of booleans as 1 or 0: MySQL takes no `true` in its
+/// BOOLEAN (a number), SQLite would keep it as a text. Any other value stays.
+fn as_boolean(kind: &str, text: &str) -> String {
+    let kind = kind.trim().to_lowercase();
+    if !matches!(kind.as_str(), "boolean" | "bool" | "tinyint(1)" | "bit(1)") {
+        return text.to_string();
+    }
+    match text.trim().to_lowercase().as_str() {
+        "true" | "t" | "yes" | "on" => "1".to_string(),
+        "false" | "f" | "no" | "off" => "0".to_string(),
+        _ => text.to_string(),
+    }
 }
 
 /// The start of a long statement, for the log.

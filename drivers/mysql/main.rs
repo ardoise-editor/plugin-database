@@ -774,6 +774,32 @@ impl Engine for Session {
                 });
             }
         }
+        // Its checks: MariaDB says the table of each, MySQL names them in the
+        // constraints of the tables; a server older than checks has none.
+        let checks = self
+            .internal(&format!(
+                "SELECT constraint_name, check_clause FROM information_schema.check_constraints \
+                 WHERE constraint_schema = {s} AND table_name = {t} ORDER BY constraint_name"
+            ))
+            .or_else(|_| {
+                self.internal(&format!(
+                    "SELECT c.constraint_name, c.check_clause \
+                     FROM information_schema.check_constraints c \
+                     JOIN information_schema.table_constraints k \
+                       ON k.constraint_schema = c.constraint_schema \
+                      AND k.constraint_name = c.constraint_name \
+                     WHERE k.table_schema = {s} AND k.table_name = {t} \
+                       AND k.constraint_type = 'CHECK' ORDER BY c.constraint_name"
+                ))
+            })
+            .unwrap_or_default();
+        for r in &checks {
+            constraints.push(ConstraintDef {
+                name: cell(r, 0),
+                kind: ConstraintKind::Check,
+                definition: format!("CHECK ({})", cell(r, 1)),
+            });
+        }
         let mut foreign = |condition: String| -> Result<Vec<Row>, String> {
             self.internal(&format!(
                 "SELECT k.constraint_name, k.table_schema, k.table_name, k.column_name, \
@@ -1044,7 +1070,7 @@ mod tests {
         call(json!({"op": "query", "statements": [
             "DROP TABLE IF EXISTS se_items", "DROP TABLE IF EXISTS se_people",
             "CREATE TABLE se_people (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(40) NOT NULL, note TEXT)",
-            "CREATE TABLE se_items (id INT PRIMARY KEY, person_id INT, qty DECIMAL(8,2), CONSTRAINT fk_person FOREIGN KEY (person_id) REFERENCES se_people (id))",
+            "CREATE TABLE se_items (id INT PRIMARY KEY, person_id INT, qty DECIMAL(8,2), CONSTRAINT qty_positive CHECK (qty >= 0), CONSTRAINT fk_person FOREIGN KEY (person_id) REFERENCES se_people (id))",
             "CREATE INDEX se_items_person ON se_items (person_id)",
             "INSERT INTO se_people (name, note) VALUES ('Ann', NULL), ('Bob', ''), ('C\\'d', 'x')",
             "INSERT INTO se_items VALUES (1, 1, 2.50)",
@@ -1095,6 +1121,14 @@ mod tests {
             .constraints
             .iter()
             .any(|c| c.kind == ConstraintKind::Foreign && c.name == "fk_person"));
+        // Its check, as the server writes it.
+        let check = structure
+            .constraints
+            .iter()
+            .find(|c| c.kind == ConstraintKind::Check)
+            .unwrap();
+        assert_eq!(check.name, "qty_positive");
+        assert!(check.definition.contains("qty") && check.definition.contains(">= 0"));
         assert!(structure
             .indexes
             .iter()

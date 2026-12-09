@@ -1759,10 +1759,11 @@ pub async fn copy_table(
         let read = structure(source.clone(), from.clone()).await;
         source_log.extend(read.executed);
         let shape = read.result?;
+        let (from_dialect, to_dialect) = (source.target.dialect, dest.target.dialect);
         let made = run_transaction(
             dest.clone(),
             to.database.clone(),
-            ddl::copy_statements(&to.schema, &to.table, &shape),
+            ddl::copy_statements(from_dialect, to_dialect, &to.schema, &to.table, &shape),
         )
         .await;
         dest_log.extend(made.executed);
@@ -1772,37 +1773,47 @@ pub async fn copy_table(
         if !with_data {
             return Ok(0);
         }
+        let made_shape = if from_dialect == protocol::Dialect::Postgres
+            && to_dialect == protocol::Dialect::Postgres
+        {
+            shape.clone()
+        } else {
+            ddl::ported(from_dialect, to_dialect, &shape)
+        };
         let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-        let file = dir.path().join("rows.csv").to_string_lossy().to_string();
+        // In JSON, a NULL is not an empty text.
+        let file = dir.path().join("rows.json").to_string_lossy().to_string();
         let out = export(
             None,
             source.clone(),
             from.clone(),
             Query::default(),
             file.clone(),
-            "csv",
+            "json",
         )
         .await;
         source_log.extend(out.executed);
         out.result?;
         let spec = protocol::ImportSpec {
-            format: "csv".into(),
+            format: "json".into(),
             delimiter: ",".into(),
             header: true,
             file_columns: shape.columns.len(),
             empty_null: false,
             // The copy of a table was written by this program.
             encoding: "UTF-8".into(),
-            mapping: shape
+            // The values as the columns that receive them are typed; a
+            // column computed by PostgreSQL is computed again there.
+            mapping: made_shape
                 .columns
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| !c.generated)
                 .map(|(index, c)| protocol::ImportColumn {
                     index,
+                    key: c.name.clone(),
                     column: c.name.clone(),
                     kind: c.kind.clone(),
-                    ..Default::default()
                 })
                 .collect(),
         };
@@ -1811,7 +1822,13 @@ pub async fn copy_table(
         let rows = loaded
             .result
             .map_err(|e| format!("{} {e}", t!("db.copy_data_failed")))?;
-        let restart = ddl::restart_sequences(&to.schema, &to.table, &shape);
+        // The numbers of PostgreSQL go on after the rows; the other systems
+        // go on by themselves.
+        let restart = if to_dialect == protocol::Dialect::Postgres {
+            ddl::restart_sequences(&to.schema, &to.table, &made_shape)
+        } else {
+            Vec::new()
+        };
         if !restart.is_empty() {
             let put = run_statements_in(dest.clone(), to.database.clone(), restart).await;
             dest_log.extend(put.executed);
@@ -4149,6 +4166,270 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         eprintln!("statements run on: {seen:?}");
+    }
+
+    /// A table copied from each system to each other one (and to itself),
+    /// with its rows, its key, its unique and check constraints, an index and
+    /// a column that numbers the rows: the sources of
+    /// `live_table_statements_and_triggers_run`.
+    #[test]
+    #[ignore]
+    fn live_tables_are_copied_from_one_system_to_another() {
+        use protocol::{ConstraintKind, Dialect};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("ardoise-cp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = |var: &str| {
+            let spec = std::env::var(var).ok()?;
+            let p: Vec<String> = spec.split(':').map(String::from).collect();
+            Some((
+                p[0].clone(),
+                p[1].parse::<u16>().ok()?,
+                p[2].clone(),
+                p[3].clone(),
+                p[4].clone(),
+            ))
+        };
+        let file_source = |dialect: Dialect, file: String| Params {
+            target: Target {
+                dialect,
+                database: file,
+                ..Target::default()
+            },
+            scope: Scope::default(),
+            driver: String::new(),
+            browse: None,
+        };
+        let mut sources: Vec<(Dialect, String, Params)> = Vec::new();
+        if std::env::var("ARDOISE_DB_DRIVER_SQLITE").is_ok() {
+            let file = dir.join("cp.sqlite");
+            std::fs::write(&file, b"").unwrap();
+            let file = file.display().to_string();
+            sources.push((
+                Dialect::Sqlite,
+                "main".into(),
+                file_source(Dialect::Sqlite, file),
+            ));
+        }
+        if std::env::var("ARDOISE_DB_DRIVER_DUCKDB").is_ok() {
+            let file = dir.join("cp.duckdb").display().to_string();
+            let made = runtime.block_on(run_statements(
+                file_source(Dialect::Duckdb, ":memory:".into()),
+                vec![
+                    format!("ATTACH '{file}' AS made"),
+                    "DETACH made".to_string(),
+                ],
+            ));
+            assert!(made.result.unwrap().failed.is_none());
+            sources.push((
+                Dialect::Duckdb,
+                "main".into(),
+                file_source(Dialect::Duckdb, file),
+            ));
+        }
+        let mut servers = Vec::new();
+        if std::env::var("ARDOISE_DB_DRIVER").is_ok() {
+            servers.extend(server("SE_PG_TEST").map(|t| (Dialect::Postgres, t)));
+        }
+        if std::env::var("ARDOISE_DB_DRIVER_MYSQL").is_ok() {
+            for var in ["SE_MY_TEST", "SE_MARIA_TEST"] {
+                servers.extend(server(var).map(|t| (Dialect::Mysql, t)));
+            }
+        }
+        for (dialect, (host, port, database, user, password)) in servers {
+            let schema = if dialect == Dialect::Mysql {
+                database.clone()
+            } else {
+                "public".to_string()
+            };
+            let params = Params {
+                target: Target {
+                    dialect,
+                    host,
+                    port,
+                    database,
+                    user,
+                    password,
+                    ..Target::default()
+                },
+                scope: Scope::default(),
+                driver: String::new(),
+                browse: None,
+            };
+            sources.push((dialect, schema, params));
+        }
+        let run = |params: &Params, statements: Vec<String>| {
+            let ran = runtime
+                .block_on(run_statements(params.clone(), statements.clone()))
+                .result
+                .unwrap();
+            assert!(
+                ran.failed.is_none(),
+                "{:?} {statements:?}: {:?}",
+                params.target.dialect,
+                ran.failed
+            );
+        };
+        let table_ref = |params: &Params, schema: &str, table: &str| TableRef {
+            database: params.target.database.clone(),
+            schema: schema.to_string(),
+            table: table.to_string(),
+        };
+        let drop = |params: &Params, schema: &str, table: &str| {
+            let name = ddl::typed_name(params.target.dialect, schema, table);
+            let _ = runtime.block_on(run_statements(
+                params.clone(),
+                vec![format!("DROP TABLE IF EXISTS {name}")],
+            ));
+        };
+        // The same table in each system, as one writes it there.
+        for (dialect, schema, params) in &sources {
+            let name = ddl::typed_name(*dialect, schema, "live_src");
+            drop(params, schema, "live_src");
+            let (id, text, stamp) = match dialect {
+                Dialect::Postgres => (
+                    "integer GENERATED BY DEFAULT AS IDENTITY",
+                    "varchar(40)",
+                    "timestamp",
+                ),
+                Dialect::Mysql => ("INT AUTO_INCREMENT", "VARCHAR(40)", "DATETIME"),
+                Dialect::Sqlite => ("INTEGER", "VARCHAR(40)", "DATETIME"),
+                Dialect::Duckdb => ("INTEGER", "VARCHAR", "TIMESTAMP"),
+            };
+            let note = if *dialect == Dialect::Duckdb {
+                "VARCHAR"
+            } else {
+                "TEXT"
+            };
+            run(
+                params,
+                vec![
+                    format!(
+                        "CREATE TABLE {name} (id {id} PRIMARY KEY, name {text} NOT NULL UNIQUE, \
+                         price DECIMAL(8,2) DEFAULT 0 CHECK (price >= 0), active BOOLEAN DEFAULT TRUE, \
+                         born DATE, seen {stamp}, note {note})"
+                    ),
+                    format!(
+                        "CREATE INDEX live_src_born ON {name} (born)"
+                    ),
+                    format!(
+                        "INSERT INTO {name} (id, name, price, active, born, seen, note) VALUES \
+                         (1, 'Ann', 12.50, TRUE, '2024-01-31', '2024-01-31 10:20:30', 'l''été'), \
+                         (2, 'Bob', 0, FALSE, NULL, NULL, NULL), \
+                         (3, 'Cé', 3.10, TRUE, '1999-12-31', '1999-12-31 23:59:59', 'a,b \"c\"')"
+                    ),
+                ],
+            );
+        }
+        let mut copied = Vec::new();
+        for (from_dialect, from_schema, from) in &sources {
+            for (to_dialect, to_schema, to) in &sources {
+                let pair = format!("{from_dialect:?} -> {to_dialect:?}");
+                drop(to, to_schema, "live_dst");
+                let done = runtime.block_on(copy_table(
+                    from.clone(),
+                    to.clone(),
+                    table_ref(from, from_schema, "live_src"),
+                    table_ref(to, to_schema, "live_dst"),
+                    true,
+                ));
+                assert_eq!(
+                    done.result,
+                    Ok(3),
+                    "{pair}: {:?}",
+                    done.dest_log.iter().map(|e| &e.sql).collect::<Vec<_>>()
+                );
+                let dest = table_ref(to, to_schema, "live_dst");
+                let shape = runtime
+                    .block_on(structure(to.clone(), dest.clone()))
+                    .result
+                    .unwrap();
+                let kinds =
+                    |k: ConstraintKind| shape.constraints.iter().filter(|c| c.kind == k).count();
+                assert_eq!(kinds(ConstraintKind::Primary), 1, "{pair}: {shape:?}");
+                // MySQL keeps a unique constraint as a unique index.
+                let unique = shape.indexes.iter().filter(|i| i.unique).count();
+                assert_eq!(
+                    kinds(ConstraintKind::Unique) + unique,
+                    1,
+                    "{pair}: {shape:?}"
+                );
+                assert_eq!(kinds(ConstraintKind::Check), 1, "{pair}: {shape:?}");
+                assert_eq!(shape.indexes.len() - unique, 1, "{pair}: {shape:?}");
+                let page = runtime
+                    .block_on(rows(
+                        to.clone(),
+                        dest.clone(),
+                        Query {
+                            limit: 10,
+                            order: vec![("id".into(), false)],
+                            ..Query::default()
+                        },
+                    ))
+                    .result
+                    .unwrap();
+                let column = |name: &str| {
+                    let at = page.columns.iter().position(|c| c.name == name).unwrap();
+                    page.rows.iter().map(|r| r[at].clone()).collect::<Vec<_>>()
+                };
+                let some = |v: &[&str]| v.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>();
+                assert_eq!(column("id"), some(&["1", "2", "3"]), "{pair}");
+                assert_eq!(column("name"), some(&["Ann", "Bob", "Cé"]), "{pair}");
+                assert_eq!(
+                    column("note"),
+                    vec![
+                        Some("l'été".to_string()),
+                        None,
+                        Some("a,b \"c\"".to_string())
+                    ],
+                    "{pair}"
+                );
+                assert_eq!(column("born")[1], None, "{pair}");
+                assert!(
+                    column("born")[0]
+                        .as_deref()
+                        .is_some_and(|d| d.starts_with("2024-01-31")),
+                    "{pair}: {:?}",
+                    column("born")
+                );
+                assert!(
+                    column("seen")[2]
+                        .as_deref()
+                        .is_some_and(|d| d.contains("23:59:59")),
+                    "{pair}: {:?}",
+                    column("seen")
+                );
+                let price = column("price");
+                assert!(
+                    price[0].as_deref().is_some_and(|p| p.starts_with("12.5")),
+                    "{pair}: {price:?}"
+                );
+                let active = column("active");
+                assert!(
+                    matches!(active[1].as_deref(), Some("false" | "0" | "f")),
+                    "{pair}: {active:?}"
+                );
+                // The numbers go on after the copied rows, where the systems
+                // number rows by themselves (DuckDB only with a sequence).
+                let name = ddl::typed_name(*to_dialect, to_schema, "live_dst");
+                if *to_dialect != Dialect::Duckdb && *from_dialect != Dialect::Duckdb {
+                    run(
+                        to,
+                        vec![format!("INSERT INTO {name} (name) VALUES ('New')")],
+                    );
+                }
+                drop(to, to_schema, "live_dst");
+                copied.push(pair);
+            }
+        }
+        for (_, schema, params) in &sources {
+            drop(params, schema, "live_src");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("copied: {copied:?}");
     }
 
     /// The plans of SQLite, DuckDB, MySQL and MariaDB read as trees, through

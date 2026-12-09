@@ -64,6 +64,7 @@
   "db.copy_database_hint": "celle de la source",
   "db.copy_done": "Terminé : %{n} lignes copiées.",
   "db.copy_hint": "Copiés : colonnes, clés primaires, contraintes d'unicité et de vérification, index, commentaires. Non copiés : clés étrangères, triggers, partitionnement.",
+  "db.copy_other_system": "Vers un autre système, chaque type devient le plus proche du sien (un texte, une date, un nombre…) ; une valeur par défaut ou un index qu'il ne sait pas écrire n'est pas copié.",
   "db.copy_insert": "Copier la sélection en INSERT",
   "db.copy_markdown": "Copier la sélection en Markdown",
   "db.copy_name": "Nom de la table",

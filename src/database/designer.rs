@@ -478,7 +478,7 @@ pub fn parse_index(definition: &str) -> Option<ParsedIndex> {
 
 /// A list typed with commas, cut at the commas that are not inside
 /// parentheses.
-fn split_top(text: &str) -> Vec<String> {
+pub(crate) fn split_top(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut current = String::new();

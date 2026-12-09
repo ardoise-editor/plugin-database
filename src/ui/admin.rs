@@ -1195,6 +1195,14 @@ pub fn copy(ui: &mut Ui, state: &State, copy: &CopyTable) -> Node {
         ),
         muted(t!("db.copy_hint").to_string()),
     ]);
+    // To another system: its types are not those of the source.
+    let dialect = |id: u64| state.connection(id).map(|c| c.dialect);
+    if copy
+        .dest
+        .is_some_and(|dest| dialect(dest) != dialect(copy.from.0))
+    {
+        body.push(muted(t!("db.copy_other_system").to_string()));
+    }
     if let Some(error) = &copy.error {
         body.push(text(error.clone()).style(TextStyle::Error));
     }

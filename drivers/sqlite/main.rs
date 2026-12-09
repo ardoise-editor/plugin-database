@@ -494,6 +494,26 @@ impl Engine for Session {
                 }
             }
         }
+        // The checks, as the statement that made the table writes them.
+        let made: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        for (i, (name, condition)) in checks(made.as_deref().unwrap_or(""))
+            .into_iter()
+            .enumerate()
+        {
+            constraints.push(ConstraintDef {
+                name: name.unwrap_or_else(|| format!("check_{}", i + 1)),
+                kind: ConstraintKind::Check,
+                definition: format!("CHECK ({condition})"),
+            });
+        }
         // The foreign keys of other tables that point to this one.
         let mut referenced_by = Vec::new();
         let others: Vec<String> = {
@@ -737,6 +757,81 @@ impl Engine for Session {
     }
 }
 
+/// The `CHECK (…)` of a `CREATE TABLE`, with the name given to each after
+/// `CONSTRAINT`: what is between its parentheses. A word inside a text or a
+/// quoted name is not one.
+fn checks(sql: &str) -> Vec<(Option<String>, String)> {
+    // The statement as words and parentheses, texts and names whole.
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens: Vec<(String, usize)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let start = i;
+        if c == '\'' || c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == close {
+                    if close != ']' && chars.get(i + 1) == Some(&close) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_alphanumeric() || c == '_' {
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        let token: String = chars[start..i.min(chars.len())].iter().collect();
+        if !token.trim().is_empty() {
+            tokens.push((token, start));
+        }
+    }
+    let mut found = Vec::new();
+    for (t, (token, _)) in tokens.iter().enumerate() {
+        if !token.eq_ignore_ascii_case("check")
+            || tokens.get(t + 1).map(|n| n.0.as_str()) != Some("(")
+        {
+            continue;
+        }
+        let open = tokens[t + 1].1;
+        let mut depth = 0;
+        let mut end = None;
+        for (token, at) in &tokens[t + 1..] {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(*at);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { continue };
+        let condition: String = chars[open + 1..end].iter().collect();
+        let name = (t >= 2 && tokens[t - 2].0.eq_ignore_ascii_case("constraint")).then(|| {
+            let n = &tokens[t - 1].0;
+            match n.chars().next() {
+                Some('"' | '`' | '\'') => n[1..n.len() - 1].to_string(),
+                Some('[') => n[1..n.len() - 1].to_string(),
+                _ => n.clone(),
+            }
+        });
+        found.push((name, condition.trim().to_string()));
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,6 +862,32 @@ mod tests {
         request["target"] = json!({ "database": path, "dialect": "sqlite" });
         let open = |r: &Request| Session::open(r).map(|s| Box::new(s) as Box<dyn Engine>);
         common::run(&request.to_string(), &mut None, &open, false)
+    }
+
+    #[test]
+    fn the_checks_of_a_table_are_read() {
+        let found = checks(
+            "CREATE TABLE t (a INT CHECK (a > 0), \"check\" TEXT DEFAULT 'check (x)', \
+             b INT, CONSTRAINT \"b big\" CHECK (b < (a * 2)), [c] INT check(c IN (1, 2)))",
+        );
+        assert_eq!(
+            found,
+            vec![
+                (None, "a > 0".to_string()),
+                (Some("b big".to_string()), "b < (a * 2)".to_string()),
+                (None, "c IN (1, 2)".to_string()),
+            ]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db").to_string_lossy().into_owned();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE p (price NUMERIC CHECK (price >= 0))")
+            .unwrap();
+        let read = call(&path, json!({"op": "structure", "table": "p"})).unwrap();
+        let structure: Structure = serde_json::from_value(read["structure"].clone()).unwrap();
+        assert_eq!(structure.constraints[0].kind, ConstraintKind::Check);
+        assert_eq!(structure.constraints[0].definition, "CHECK (price >= 0)");
     }
 
     #[test]
@@ -1139,6 +1260,43 @@ mod tests {
             .query_row("SELECT count(*) FROM customers", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 7);
+    }
+
+    #[test]
+    fn a_truth_goes_into_a_boolean_as_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.db").to_string_lossy().into_owned();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE flags (name TEXT, on_ BOOLEAN)")
+            .unwrap();
+        let file = dir.path().join("in.json");
+        std::fs::write(
+            &file,
+            r#"[{"n": "a", "o": true}, {"n": "b", "o": "false"}, {"n": "c", "o": "t"}]"#,
+        )
+        .unwrap();
+        let spec = json!({"format": "json", "delimiter": ",", "header": true, "file_columns": 2,
+            "empty_null": false,
+            "mapping": [
+                {"index": 0, "key": "n", "column": "name", "kind": "TEXT"},
+                {"index": 1, "key": "o", "column": "on_", "kind": "BOOLEAN"}]});
+        let done = call(
+            &path,
+            json!({"op": "import", "schema": "main", "table": "flags",
+                   "path": file.to_string_lossy(), "import": spec}),
+        )
+        .unwrap();
+        assert_eq!(done["imported"], 3);
+        let conn = Connection::open(&path).unwrap();
+        let read: Vec<i64> = conn
+            .prepare("SELECT on_ FROM flags ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(read, vec![1, 0, 1]);
     }
 
     #[test]
