@@ -208,13 +208,13 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                                 .iter()
                                 .map(|n| {
                                     ui.tree_item(n.to_string(), DbMsg::Toggle(schema_key.clone()))
-                                        .icon("#")
+                                        .icon("hash")
                                 })
                                 .collect();
                             items.push(folder(
                                 ui,
                                 "sequences",
-                                "#",
+                                "hash",
                                 t!("db.tree_sequences").to_string(),
                                 rows,
                             ));
@@ -815,7 +815,7 @@ mod tests {
         assert_eq!(detail("items_note"), Some(t!("db.tree_index").to_string()));
         // The folders: a glyph, and their count apart.
         let folder = row_of(&rows, &t!("db.tree_sequences"));
-        assert_eq!(folder.icon.as_deref(), Some("#"));
+        assert_eq!(folder.icon.as_deref(), Some("hash"));
         assert_eq!(folder.detail.as_deref(), Some("1"));
         // A schema says how many tables it has, when nothing is filtered.
         assert_eq!(row_of(&rows, "public").detail.as_deref(), Some("2"));
