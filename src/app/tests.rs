@@ -2572,3 +2572,65 @@ fn the_menu_of_a_cell_is_in_groups_and_the_changes_go_with_their_line() {
     // The same 18 entries as before, in their new places.
     assert_eq!(all.iter().filter(|m| !m.separator).count(), 18);
 }
+
+#[test]
+fn the_tables_of_the_tabs_come_back_in_their_tabs_at_the_next_run() {
+    use crate::database::{Dialog, Field};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tabs.json");
+    let open = |app: &mut App, table: &str| {
+        let id = app.db.connections[0].id;
+        let _ = app.update(Message::Db(DbMsg::OpenTable(
+            id,
+            "shop".into(),
+            "public".into(),
+            table.into(),
+        )));
+        app.tab_ids[app.current_file.as_ref().unwrap()].clone()
+    };
+    let mut first = app();
+    let mut form = Dialog::new();
+    form.set(Field::User, "dev".into());
+    first.db.apply(&form).unwrap();
+    first.keep_tabs_in(file.clone());
+    assert_eq!(open(&mut first, "items"), "table-1");
+    assert_eq!(open(&mut first, "orders"), "table-2");
+    // An id is never given twice: closing table-1, the next is table-3
+    // (it was table-2 again, the tab of another table).
+    let items = first.path_of("table-1").unwrap();
+    let _ = first.close_path(items);
+    assert_eq!(open(&mut first, "products"), "table-3");
+
+    // The next run: the editor brings back table-2 and table-3.
+    let mut next = app();
+    next.db.connections = first.db.connections.clone();
+    next.keep_tabs_in(file.clone());
+    assert!(next.kept_table("table-2") && next.kept_table("table-3"));
+    // The closed one is not kept.
+    assert!(!next.kept_table("table-1"));
+    let said = |task: crate::task::Task<Message>| {
+        let (mut effects, mut futures) = (Vec::new(), Vec::new());
+        task.split(&mut effects, &mut futures);
+        effects
+    };
+    let task = next.update(Message::Db(DbMsg::RestoreTab("table-2".into())));
+    // Its table, in its own tab.
+    let path = next.path_of("table-2").expect("opened in its tab");
+    assert_eq!(next.db_tabs[&path].table, "orders");
+    assert!(said(task).iter().any(|e| matches!(e,
+        crate::task::Effect::OpenTab(id, title) if id == "table-2" && title == "orders")));
+    assert!(!next.kept_table("table-2"));
+    // A new table does not take an id of the last run.
+    assert_eq!(open(&mut next, "customers"), "table-4");
+
+    // Its data source removed: the tab closes, and is forgotten.
+    next.db.connections.clear();
+    let task = next.update(Message::Db(DbMsg::RestoreTab("table-3".into())));
+    assert!(said(task).contains(&crate::task::Effect::CloseTab("table-3".into())));
+    assert!(!next.kept_table("table-3"));
+    // What is left kept on disk: the tables open now.
+    assert!(crate::app::KeptTabs::read(&file)
+        .tabs
+        .values()
+        .all(|t| ["orders", "customers"].contains(&t.table.as_str())));
+}

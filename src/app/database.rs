@@ -1579,6 +1579,10 @@ impl App {
                 Task::none()
             }
             DbMsg::ShowConsole => self.db_show_console(true),
+            DbMsg::RestoreTab(id) => match self.restore_tab(&id) {
+                Some(task) => task,
+                None => Task::effect(super::Effect::CloseTab(id)),
+            },
             DbMsg::ToggleConsole => {
                 if !self.db.console.open {
                     return self.db_show_console(true);

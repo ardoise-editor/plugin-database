@@ -617,9 +617,14 @@ impl Plugin for DbPlugin {
             .enable_all()
             .build()
             .expect("a runtime");
+        let mut app = App::new();
+        // The tables of the tabs the editor brings back.
+        if let Some(dir) = crate::fsutil::data_dir() {
+            app.keep_tabs_in(dir.join("tabs.json"));
+        }
         let shared = Shared {
             state: Arc::new(Mutex::new(State {
-                app: App::new(),
+                app,
                 panels: HashMap::new(),
                 open_tabs: Default::default(),
                 titles: Default::default(),
@@ -700,7 +705,14 @@ impl Plugin for DbPlugin {
                 shared.dispatch(Message::Db(DbMsg::ToggleConsole));
                 return;
             }
-            // A tab the session kept, of a table no longer open: it goes.
+            // A tab the editor brought back from the last run: its table
+            // is opened in it again.
+            if state.app.kept_table(panel) {
+                drop(state);
+                shared.dispatch(Message::Db(DbMsg::RestoreTab(panel.to_string())));
+                return;
+            }
+            // A tab the session kept, of nothing known now: it goes.
             let known = panel == crate::TREE
                 || panel == crate::CONSOLE
                 || state.app.path_of(panel).is_some()
@@ -742,6 +754,7 @@ impl Plugin for DbPlugin {
                 let mut state = lock(&shared.state);
                 state.app.db_tabs.remove(&path);
                 state.app.tab_ids.remove(&path);
+                state.app.forget_tab(tab);
             }
             shared.render();
             return;

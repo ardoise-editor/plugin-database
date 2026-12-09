@@ -186,6 +186,9 @@ pub enum DbMsg {
     /// The console shown, whatever it was (the button of the tree: the
     /// editor has no way to hide a panel, its own cross does).
     ShowConsole,
+    /// A tab of the last run, shown: its table opened again in it, or the
+    /// tab closed if that can't be.
+    RestoreTab(String),
     ConsoleTab(console::ConsoleTab),
     ConsoleConnection(u64),
     /// The database of the server the console runs in (empty: the connection's own).
