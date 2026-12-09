@@ -452,7 +452,6 @@
   "db.run_tip": "Exécuter la sélection ou la requête courante",
   "db.saved_go": "Enregistrer",
   "db.saved_go_tip": "Enregistrer cette requête sous un nom, dans l'onglet Enregistrées",
-  "db.log_full": "Requête entière",
   "db.console_done_one": "1 requête exécutée en %{ms} ms.",
   "db.console_changed_one": "1 ligne modifiée."
 }
