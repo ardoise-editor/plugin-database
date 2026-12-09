@@ -1048,7 +1048,17 @@ fn bare_type(kind: &str) -> String {
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Without its length, `character` is `character(1)` and `bit` is
+    // `bit(1)`: a cast to them would cut the value. Their types of any
+    // length take the value whole.
+    let (base, arrays) = out.split_at(out.find('[').unwrap_or(out.len()));
+    let base = match base.trim_end() {
+        "character" | "char" | "bpchar" => "bpchar",
+        "bit" => "bit varying",
+        other => other,
+    };
+    format!("{base}{arrays}")
 }
 
 fn quote(name: &str) -> String {
@@ -1596,8 +1606,11 @@ fn structure(client: &mut Client, request: &Request) -> Result<Value, String> {
     .map_err(clean)?;
     let constraints = internal_query(
         client,
+        // PostgreSQL 18 keeps each NOT NULL as a constraint (`n`): it is
+        // already said by the column, and it is not dropped on its own.
         "SELECT conname::text, contype::text, pg_get_constraintdef(oid) \
-         FROM pg_constraint WHERE conrelid = $1::text::regclass ORDER BY contype, conname",
+         FROM pg_constraint WHERE conrelid = $1::text::regclass AND contype <> 'n' \
+         ORDER BY contype, conname",
         &[&name],
     )
     .map_err(clean)?;
@@ -2937,6 +2950,11 @@ mod tests {
             "timestamp with time zone"
         );
         assert_eq!(bare_type("integer"), "integer");
+        // A length that is not 1 is kept by the column, not cut by the cast.
+        assert_eq!(bare_type("character(2)"), "bpchar");
+        assert_eq!(bare_type("character(2)[]"), "bpchar[]");
+        assert_eq!(bare_type("bit(8)"), "bit varying");
+        assert_eq!(bare_type("character varying"), "character varying");
         assert_eq!(bare_type("\"my(type)\""), "\"my(type)\"");
     }
 
