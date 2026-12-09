@@ -2457,3 +2457,34 @@ fn the_pending_changes_are_counted_in_words_that_agree() {
     let _ = app.update(Message::Db(DbMsg::EditCommit(path.clone())));
     assert!(shown(&app).contains(t!("db.pending", n = 2).as_ref()));
 }
+
+#[test]
+fn the_menu_of_a_cell_is_in_groups_and_the_changes_go_with_their_line() {
+    let menu = |editable: bool| {
+        let (app, path) = db_app(editable);
+        crate::ui::table::menu(&app.db_tabs[&path])
+    };
+    let groups = |items: &[ardoise_plugin::ui::MenuItem]| {
+        items
+            .split(|m| m.separator)
+            .map(|g| g.iter().map(|m| m.action.clone()).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let all = menu(true);
+    let found = groups(&all);
+    assert_eq!(found.len(), 5);
+    assert_eq!(found[0], ["menu:view", "menu:form", "menu:links"]);
+    assert_eq!(found[1][0], "menu:copy");
+    assert_eq!(found[2], ["menu:filter", "menu:hide"]);
+    assert_eq!(found[4], ["menu:add", "menu:revert", "menu:delete"]);
+    // Deleting a row is red, and last.
+    assert!(all.last().unwrap().danger);
+    assert_eq!(all.iter().filter(|m| m.danger).count(), 1);
+    // A table that cannot be changed: three groups, no line left behind.
+    let read = menu(false);
+    assert_eq!(groups(&read).len(), 3);
+    assert!(!read.last().unwrap().separator);
+    assert!(!read.iter().any(|m| m.action == "menu:edit"));
+    // The same 18 entries as before, in their new places.
+    assert_eq!(all.iter().filter(|m| !m.separator).count(), 18);
+}

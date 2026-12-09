@@ -30,52 +30,66 @@ pub fn menu_message(path: &Path, action: &str, row: usize, col: usize) -> Option
     ))
 }
 
-pub(super) fn menu(tab: &TableTab) -> Vec<MenuItem> {
+pub(crate) fn menu(tab: &TableTab) -> Vec<MenuItem> {
+    // (action, label, picto, enabled), from what is done most to what is
+    // most risky; the changes only when the table can be changed.
     let editable = tab.editable();
-    let mut items = vec![
-        ("view", t!("db.cell_view"), true),
-        ("copy", t!("db.cell_copy"), true),
-        ("hide", t!("db.hide_column"), true),
-        (
-            "filter",
-            t!("db.filter_by_value"),
-            tab.query.is_none() || tab.paged,
-        ),
-        ("copy_csv", t!("db.copy_csv"), true),
-        ("copy_insert", t!("db.copy_insert"), true),
-        ("copy_markdown", t!("db.copy_markdown"), true),
-        ("copy_tsv", t!("db.copy_tsv"), true),
-        ("form", t!("db.form_open"), true),
-        ("row_copy", t!("db.row_copy"), true),
-        (
-            "links",
-            t!("db.links_menu"),
-            tab.structure.is_some() && tab.query.is_none(),
-        ),
+    let mut groups = vec![
+        vec![
+            ("view", t!("db.cell_view"), Some("eye"), true),
+            ("form", t!("db.form_open"), None, true),
+            (
+                "links",
+                t!("db.links_menu"),
+                Some("link"),
+                tab.structure.is_some() && tab.query.is_none(),
+            ),
+        ],
+        vec![
+            ("copy", t!("db.cell_copy"), Some("copy"), true),
+            ("row_copy", t!("db.row_copy"), None, true),
+            ("copy_csv", t!("db.copy_csv"), None, true),
+            ("copy_insert", t!("db.copy_insert"), None, true),
+            ("copy_markdown", t!("db.copy_markdown"), None, true),
+            ("copy_tsv", t!("db.copy_tsv"), None, true),
+        ],
+        vec![
+            (
+                "filter",
+                t!("db.filter_by_value"),
+                Some("funnel"),
+                tab.query.is_none() || tab.paged,
+            ),
+            ("hide", t!("db.hide_column"), Some("eye-off"), true),
+        ],
     ];
     if editable {
-        items.extend([
-            ("edit", t!("db.cell_edit"), true),
-            ("null", t!("db.cell_null"), true),
-            ("default", t!("db.cell_default"), true),
-            ("pick", t!("db.pick_date"), true),
-            ("add", t!("db.row_add"), true),
-            ("delete", t!("db.row_delete"), true),
-            ("revert", t!("db.row_revert"), true),
+        groups.extend([
+            vec![
+                ("edit", t!("db.cell_edit"), Some("pencil"), true),
+                ("null", t!("db.cell_null"), None, true),
+                ("default", t!("db.cell_default"), None, true),
+                ("pick", t!("db.pick_date"), Some("calendar"), true),
+            ],
+            vec![
+                ("add", t!("db.row_add"), Some("plus"), true),
+                ("revert", t!("db.row_revert"), Some("undo-2"), true),
+                ("delete", t!("db.row_delete"), Some("trash-2"), true),
+            ],
         ]);
     }
-    items
-        .into_iter()
-        .map(|(action, label, enabled)| {
-            let item = MenuItem::new(label.to_string(), format!("menu:{action}")).enabled(enabled);
+    super::tree::menu_of(groups, |(action, label, icon, enabled)| {
+        let mut item = MenuItem::new(label.to_string(), format!("menu:{action}")).enabled(enabled);
+        if let Some(icon) = icon {
+            item = item.icon(icon);
+        }
+        match action {
             // F4 opens the form of the row, as it did.
-            if action == "form" {
-                item.key("F4")
-            } else {
-                item
-            }
-        })
-        .collect()
+            "form" => item.key("F4"),
+            "delete" => item.danger(),
+            _ => item,
+        }
+    })
 }
 
 fn the_grid(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
@@ -157,7 +171,8 @@ fn the_grid(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
     });
     g.filters = tab.show_filters;
     g.menu = menu(tab);
-    for item in &g.menu {
+    // The lines between groups send nothing.
+    for item in g.menu.iter().filter(|m| !m.separator) {
         ui.menu(&item.action, path);
     }
     ui.grid("rows", path);
