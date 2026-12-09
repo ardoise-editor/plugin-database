@@ -73,6 +73,9 @@ impl App {
                             self.set_status(t!("db.diagram_empty"), false);
                         } else {
                             let mermaid = database::diagram::to_mermaid(&diagram);
+                            // The tab says what it shows, as the tab of a
+                            // table does: "Diagram of public".
+                            let title = t!("db.diagram_title", schema = schema).to_string();
                             self.diagram = Some(database::diagram::Shown {
                                 title: schema,
                                 diagram,
@@ -80,7 +83,7 @@ impl App {
                             });
                             return Task::effect(crate::task::Effect::OpenTab(
                                 crate::ui::DIAGRAM.into(),
-                                t!("db.diagram").to_string(),
+                                title,
                             ));
                         }
                     }

@@ -112,7 +112,6 @@
   "db.dgen_comment": "Commentaire",
   "db.dgen_name": "Nom de la table",
   "db.dgen_schema": "Schéma",
-  "db.diagram": "Afficher le diagramme",
   "db.diagram_copied": "Diagramme copié en texte Mermaid",
   "db.diagram_empty": "Ce schéma n'a pas de table à dessiner",
   "db.diagram_mermaid": "Copier en Mermaid",

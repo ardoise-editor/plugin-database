@@ -550,7 +550,13 @@ fn windows(app: &App) -> Vec<(&'static str, String, bool)> {
                 || db.confirm.is_some()
                 || db.ssh_trust.is_some(),
         ),
-        (DIAGRAM, t!("db.diagram").to_string(), app.diagram.is_some()),
+        (
+            DIAGRAM,
+            app.diagram.as_ref().map_or_else(String::new, |d| {
+                t!("db.diagram_title", schema = d.title).to_string()
+            }),
+            app.diagram.is_some(),
+        ),
     ]
 }
 
