@@ -231,16 +231,27 @@ fn queries(ui: &mut Ui, app: &App) -> Node {
 
 fn saved(ui: &mut Ui, app: &App) -> Node {
     let c = &app.db.console;
-    let keep = row([
-        ui.input(
+    let has_sql = !c.editor.text().trim().is_empty();
+    // The keyboard is in it on arriving (by Save, or by the tab): the name
+    // is typed at once, and Enter keeps the query.
+    let name = ui
+        .input(
             "saved_name",
             &c.save_name,
             t!("db.saved_name"),
             DbMsg::SavedName,
-        ),
+        )
+        .focused();
+    let name = if has_sql {
+        ui.submit(name, DbMsg::SavedKeep)
+    } else {
+        name
+    };
+    let keep = row([
+        name,
         ui.button_if(
             t!("db.saved_keep").to_string(),
-            (!c.editor.text().trim().is_empty()).then_some(DbMsg::SavedKeep),
+            has_sql.then_some(DbMsg::SavedKeep),
         )
         .button_style(ButtonStyle::Primary),
     ])
@@ -489,6 +500,34 @@ mod tests {
             ui.message(&event),
             Some(DbMsg::ConsoleTab(ConsoleTab::Saved))
         ));
+        // There, the name takes the keyboard.
+        app.db.console.tab = ConsoleTab::Saved;
+        let json = serde_json::to_value(view(&mut Ui::new(true), &app)).unwrap();
+        let mut found = None;
+        fn field<'a>(v: &'a serde_json::Value, out: &mut Option<&'a serde_json::Value>) {
+            if v["id"] == "saved_name" {
+                *out = Some(v);
+            }
+            match v {
+                serde_json::Value::Object(m) => m.values().for_each(|c| field(c, out)),
+                serde_json::Value::Array(l) => l.iter().for_each(|c| field(c, out)),
+                _ => {}
+            }
+        }
+        field(&json, &mut found);
+        assert_eq!(found.unwrap()["focus"], true);
+        let submit = found.unwrap()["submit"].as_str().unwrap().to_string();
+        let ui = {
+            let mut ui = Ui::new(true);
+            let _ = view(&mut ui, &app);
+            ui
+        };
+        let event = ardoise_plugin::protocol::UiEvent {
+            panel: "console".into(),
+            action: submit,
+            value: None,
+        };
+        assert!(matches!(ui.message(&event), Some(DbMsg::SavedKeep)));
     }
 
     #[test]
