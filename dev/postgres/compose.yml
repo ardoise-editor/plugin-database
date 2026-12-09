@@ -1,0 +1,27 @@
+# A PostgreSQL to try the plugin on, and to run its live tests against:
+#   docker compose -f dev/postgres/compose.yml up -d
+#   ARDOISE_DB_DRIVER=target/debug/ardoise-db-postgres \
+#   SE_PG_TEST=127.0.0.1:55432:shop:dev:secret cargo test live_ -- --ignored
+# `down -v` throws the data away; the next `up` seeds it again.
+name: ardoise-db-test
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: dev
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: shop
+    # This machine only.
+    ports: ["127.0.0.1:55432:5432"]
+    volumes:
+      - ./seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+      - data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dev -d shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  data:
