@@ -307,6 +307,13 @@ impl App {
                     }
                 }
             }
+            DbMsg::ObjectToConsole(conn, database, sql) => {
+                let on = self.db_message(DbMsg::ConsoleConnection(conn));
+                let into = self.db_message(DbMsg::ConsoleDatabase(database));
+                let write = self.db_message(DbMsg::HealthToConsole(sql));
+                Task::batch([on, into, write])
+            }
+            DbMsg::CopyText(text) => crate::task::copy(text),
             DbMsg::HealthToConsole(sql) => {
                 self.db.console.append_query(&sql);
                 self.db.console.save();

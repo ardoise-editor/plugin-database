@@ -109,6 +109,14 @@ fn queries(ui: &mut Ui, app: &App) -> Node {
         // always in sight, however low the console.
         // The statement "Run" would run is framed by the editor.
         .regions(c.statement_regions());
+    // A statement just written at the end: the cursor goes to it, in sight.
+    if let Some(line) = c.reveal {
+        let at = ardoise_plugin::ui::EditorPos { line, column: 0 };
+        editor = editor.selection(ardoise_plugin::ui::EditorSelection {
+            anchor: at,
+            cursor: at,
+        });
+    }
     // The word the server blamed, underlined.
     if let Some(mark) = &c.error_mark {
         editor = editor.mark(ardoise_plugin::ui::EditorMark {

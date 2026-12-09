@@ -298,6 +298,12 @@ pub enum DbMsg {
     HealthRun(String),
     HealthRan(Done<Ran>),
     HealthToConsole(String),
+    /// A statement for an object of the tree, written in the console on its
+    /// connection and database, to be read and run: (connection, database,
+    /// statement).
+    ObjectToConsole(u64, String, String),
+    /// Text to the clipboard.
+    CopyText(String),
     /// The import window: open it for a table, the columns were read, choose
     /// the file, the file was read, its options, where a field goes, go,
     /// done, close.
@@ -385,6 +391,11 @@ pub enum Picked {
     Database(u64, String),
     Schema(u64, String, String),
     Table(u64, String, String, String, Kind),
+    /// A function (its arguments; a procedure when true), a sequence, a
+    /// type: what they offer is in their menu.
+    Routine(u64, String, String, String, String, bool),
+    Sequence(u64, String, String, String),
+    Type(u64, String, String, String),
 }
 
 /// The window that puts the rows of a file into a table.

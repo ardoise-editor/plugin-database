@@ -438,6 +438,8 @@
   "db.tree_unique_index": "index unique",
   "db.tree_foreign": "clé étrangère",
   "db.tree_check": "check",
+  "db.copy_object_name": "Copier le nom",
+  "db.drop_to_console": "DROP dans la console",
   "db.show_definition": "Voir la définition",
   "db.health_short": "Santé",
   "db.diagram_short": "Diagramme ER",

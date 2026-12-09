@@ -9,7 +9,7 @@ use ardoise_plugin::ui::{
 
 use super::Ui;
 use crate::app::App;
-use crate::database::protocol::Kind;
+use crate::database::protocol::{Dialect, Kind};
 use crate::database::{DbMsg, Picked, Tree};
 
 fn glyph(kind: Kind) -> &'static str {
@@ -178,6 +178,14 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             let rows = routines
                                 .iter()
                                 .map(|r| {
+                                    let picked = Picked::Routine(
+                                        id,
+                                        database.name.clone(),
+                                        schema.name.clone(),
+                                        r.name.clone(),
+                                        r.args.clone(),
+                                        r.procedure,
+                                    );
                                     ui.tree_item(
                                         format!("{}({})", r.name, r.args),
                                         DbMsg::ShowFunction(
@@ -189,6 +197,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                                         ),
                                     )
                                     .icon("ƒ")
+                                    .menu(menu(ui, &picked))
                                 })
                                 .collect();
                             items.push(folder(
@@ -203,8 +212,15 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             let rows = sequences
                                 .iter()
                                 .map(|n| {
+                                    let picked = Picked::Sequence(
+                                        id,
+                                        database.name.clone(),
+                                        schema.name.clone(),
+                                        n.to_string(),
+                                    );
                                     ui.tree_item(n.to_string(), DbMsg::Toggle(schema_key.clone()))
                                         .icon("hash")
+                                        .menu(menu(ui, &picked))
                                 })
                                 .collect();
                             items.push(folder(
@@ -219,8 +235,15 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             let rows = types
                                 .iter()
                                 .map(|n| {
+                                    let picked = Picked::Type(
+                                        id,
+                                        database.name.clone(),
+                                        schema.name.clone(),
+                                        n.to_string(),
+                                    );
                                     ui.tree_item(n.to_string(), DbMsg::Toggle(schema_key.clone()))
                                         .icon("τ")
+                                        .menu(menu(ui, &picked))
                                 })
                                 .collect();
                             items.push(folder(
@@ -359,7 +382,54 @@ impl Action {
 /// groups, and the bar shows those marked for it. Both come from here, so
 /// they never say different things.
 fn groups(picked: &Picked) -> Vec<Vec<Action>> {
+    // Functions, sequences and types are those of PostgreSQL.
+    let quoted = |name: &str| crate::database::completion::quoted(name, Dialect::Postgres);
+    // A function, a sequence, a type: its name, and the statement that
+    // drops it, written in the console to be read before it is run.
+    let object = |conn: u64, database: String, schema: &str, name: &str, drop: String| {
+        let qualified = format!("{}.{}", quoted(schema), quoted(name));
+        vec![
+            action(
+                t!("db.copy_object_name"),
+                Some("copy"),
+                DbMsg::CopyText(qualified),
+            ),
+            action(
+                t!("db.drop_to_console"),
+                Some("trash-2"),
+                DbMsg::ObjectToConsole(conn, database, drop),
+            )
+            .danger(),
+        ]
+    };
     match picked.clone() {
+        Picked::Routine(id, database, schema, name, args, procedure) => {
+            let what = if procedure { "PROCEDURE" } else { "FUNCTION" };
+            let drop = format!("DROP {what} {}.{}({args});", quoted(&schema), quoted(&name));
+            let mut first = object(id, database.clone(), &schema, &name, drop);
+            let drop = first.pop().expect("drop");
+            first.insert(
+                0,
+                action(
+                    t!("db.show_definition"),
+                    Some("code-xml"),
+                    DbMsg::ShowFunction(id, database, schema, name, args),
+                ),
+            );
+            vec![first, vec![drop]]
+        }
+        Picked::Sequence(id, database, schema, name) => {
+            let drop = format!("DROP SEQUENCE {}.{};", quoted(&schema), quoted(&name));
+            let mut both = object(id, database, &schema, &name, drop);
+            let drop = both.pop().expect("drop");
+            vec![both, vec![drop]]
+        }
+        Picked::Type(id, database, schema, name) => {
+            let drop = format!("DROP TYPE {}.{};", quoted(&schema), quoted(&name));
+            let mut both = object(id, database, &schema, &name, drop);
+            let drop = both.pop().expect("drop");
+            vec![both, vec![drop]]
+        }
         Picked::Connection(id) => vec![
             vec![
                 action(t!("db.refresh"), Some("refresh-cw"), DbMsg::Reload(id)).bar(),
@@ -602,7 +672,10 @@ fn bar(ui: &mut Ui, app: &App, picked: &Picked) -> Node {
         Picked::Connection(id) => label(*id),
         Picked::Database(id, database) => format!("{} · {database}", label(*id)),
         Picked::Schema(_, _, schema) => schema.clone(),
-        Picked::Table(_, _, schema, table, _) => format!("{schema}.{table}"),
+        Picked::Table(_, _, schema, table, _)
+        | Picked::Sequence(_, _, schema, table)
+        | Picked::Type(_, _, schema, table) => format!("{schema}.{table}"),
+        Picked::Routine(_, _, schema, name, args, _) => format!("{schema}.{name}({args})"),
     };
     let mut tools: Vec<Node> = groups(picked)
         .into_iter()
@@ -817,6 +890,51 @@ mod tests {
         assert_eq!(row_of(&rows, "public").detail.as_deref(), Some("2"));
         // The lines of a structure have no menu.
         assert!(row_of(&rows, "label").menu.is_empty());
+    }
+
+    #[test]
+    fn a_function_a_sequence_a_type_have_a_menu_too() {
+        let (mut app, id) = app();
+        if let Some(Tree::Loaded(databases)) = app.db.trees.get_mut(&id) {
+            let schema = &mut databases[0].schemas[0];
+            schema.routines = vec![crate::database::protocol::Routine {
+                name: "total_of".into(),
+                args: "integer".into(),
+                procedure: false,
+            }];
+            schema.types = vec!["Mood".into()];
+        }
+        let mut ui = Ui::new(true);
+        let rows = rows(&view(&mut ui, &app));
+        let sent = |label: &str| -> Vec<DbMsg> {
+            let row = row_of(&rows, label);
+            // What cannot be undone, last, after a line.
+            let last = row.menu.last().unwrap();
+            assert!(
+                last.danger && row.menu[row.menu.len() - 2].separator,
+                "{label}"
+            );
+            row.menu
+                .iter()
+                .filter(|m| !m.separator)
+                .map(|m| picked(&ui, row, m))
+                .collect()
+        };
+        let routine = sent("total_of(integer)");
+        assert!(
+            matches!(&routine[0], DbMsg::ShowFunction(_, _, _, n, a) if n == "total_of" && a == "integer")
+        );
+        assert!(matches!(&routine[1], DbMsg::CopyText(t) if t == "public.total_of"));
+        assert!(matches!(&routine[2], DbMsg::ObjectToConsole(i, d, sql)
+            if *i == id && d == "shop" && sql == "DROP FUNCTION public.total_of(integer);"));
+        let sequence = sent("invoice_number");
+        assert!(matches!(&sequence[1], DbMsg::ObjectToConsole(_, _, sql)
+            if sql == "DROP SEQUENCE public.invoice_number;"));
+        // A name that needs quotes has them.
+        let kind = sent("Mood");
+        assert!(matches!(&kind[0], DbMsg::CopyText(t) if t == "public.\"Mood\""));
+        assert!(matches!(&kind[1], DbMsg::ObjectToConsole(_, _, sql)
+            if sql == "DROP TYPE public.\"Mood\";"));
     }
 
     #[test]

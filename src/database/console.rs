@@ -94,6 +94,10 @@ pub struct Console {
     /// click away): a log of a thousand entries is not a thousand widgets.
     pub log_limit: usize,
     pub editor: text_editor::Content,
+    /// The line of a statement just written at the end (from the tree, the
+    /// health…): the editor puts its cursor there, so it is in sight. None
+    /// once the text is typed in.
+    pub reveal: Option<usize>,
     /// The connection the queries run on.
     pub connection: Option<u64>,
     /// The SQL of that connection: how the text is cut into statements.
@@ -436,6 +440,7 @@ impl Console {
             return;
         }
         self.completion = None;
+        self.reveal = None;
         let current = std::mem::take(&mut self.editor);
         self.docs[self.active].content = current;
         self.editor = std::mem::take(&mut self.docs[to].content);
@@ -448,6 +453,7 @@ impl Console {
             return;
         }
         self.completion = None;
+        self.reveal = None;
         if self.docs.len() == 1 {
             self.editor = text_editor::Content::new();
             return;
@@ -521,6 +527,7 @@ impl Console {
             )
         };
         let text = format!("{separator}{};\n", sql.trim().trim_end_matches(';'));
+        self.reveal = Some(format!("{written}{separator}").matches('\n').count());
         self.editor
             .perform(Action::Edit(Edit::Paste(std::sync::Arc::new(text))));
     }
@@ -538,6 +545,7 @@ impl Console {
             log: Vec::new(),
             log_limit: 100,
             editor: text_editor::Content::with_text(&text),
+            reveal: None,
             connection: None,
             dialect: super::protocol::Dialect::default(),
             database: String::new(),
@@ -1273,5 +1281,20 @@ mod dialect_split_tests {
                 "SELECT 3"
             ]
         );
+    }
+
+    #[test]
+    fn a_statement_written_at_the_end_is_where_the_editor_goes() {
+        let mut console = Console::load();
+        console.editor = text_editor::Content::with_text("SELECT 1;\nSELECT 2");
+        console.append_query("DROP TYPE public.mood");
+        // After a `;` and a blank line, on the fourth line (3 from 0).
+        assert_eq!(console.reveal, Some(3));
+        let lines: Vec<String> = console.editor.text().lines().map(String::from).collect();
+        assert_eq!(lines[3], "DROP TYPE public.mood;");
+        // In an empty console: the first line.
+        console.editor = text_editor::Content::new();
+        console.append_query("SELECT 3");
+        assert_eq!(console.reveal, Some(0));
     }
 }

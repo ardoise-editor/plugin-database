@@ -892,6 +892,10 @@ impl App {
                     database::Picked::Schema(id, database, schema) => {
                         self.db_message(DbMsg::Toggle(format!("{id}/{database}/{schema}")))
                     }
+                    // Their lines send what they do; only their menu picks them.
+                    database::Picked::Routine(..)
+                    | database::Picked::Sequence(..)
+                    | database::Picked::Type(..) => Task::none(),
                 }
             }
             DbMsg::Toggle(key) => {
@@ -1189,6 +1193,8 @@ impl App {
             | DbMsg::HealthRun(_)
             | DbMsg::HealthRan(_)
             | DbMsg::HealthToConsole(_)
+            | DbMsg::ObjectToConsole(..)
+            | DbMsg::CopyText(_)
             | DbMsg::ImportOpen(..)
             | DbMsg::ImportStructure(_)
             | DbMsg::ImportPick
@@ -1809,6 +1815,7 @@ impl App {
                     console.editor = crate::text_editor::Content::with_text(&text);
                     console.editor.move_to(cursor);
                     console.error_mark = None;
+                    console.reveal = None;
                 }
                 self.db.console.editor_focused = true;
                 Task::none()

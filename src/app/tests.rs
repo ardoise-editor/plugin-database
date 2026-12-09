@@ -2657,3 +2657,28 @@ fn a_primary_key_is_offered_only_to_a_table_without_one() {
     }
     assert!(shown(&d).contains(&add));
 }
+
+#[test]
+fn the_drop_of_an_object_of_the_tree_is_written_in_the_console_of_its_source() {
+    use crate::database::{Dialog, Field};
+    let mut app = app();
+    for user in ["a", "b"] {
+        let mut form = Dialog::new();
+        form.set(Field::User, user.into());
+        app.db.apply(&form).unwrap();
+    }
+    let second = app.db.connections[1].id;
+    app.effects.clear();
+    let sql = "DROP SEQUENCE public.invoice_number;".to_string();
+    let _ = app.update(Message::Db(DbMsg::ObjectToConsole(
+        second,
+        "shop".into(),
+        sql.clone(),
+    )));
+    // On the source of the object, in its database; written, not run.
+    assert_eq!(app.db.console.connection, Some(second));
+    assert_eq!(app.db.console.database, "shop");
+    assert!(app.db.console.editor.text().contains(&sql));
+    assert!(!app.db.console.running);
+    assert!(console_shown(&app));
+}
