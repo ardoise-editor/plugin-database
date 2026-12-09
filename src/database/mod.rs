@@ -16,6 +16,7 @@ pub mod diagram;
 pub mod env;
 pub mod grid;
 pub mod import;
+pub mod plan;
 // The driver uses parts of it that the app does not.
 #[allow(dead_code)]
 pub mod protocol;
@@ -228,6 +229,8 @@ pub enum DbMsg {
     ShowDiagram(u64, String, String),
     DiagramLoaded(String, Done<protocol::Catalog>),
     CopyDiagram,
+    /// A step of the plan folded or unfolded, by its place.
+    PlanToggle(String),
     SchemaName(String),
     SchemaCreate,
     SchemaClose,
@@ -304,6 +307,17 @@ pub enum DbMsg {
     ObjectToConsole(u64, String, String),
     /// Text to the clipboard.
     CopyText(String),
+    /// The name of a table or another object, with its schema, as one
+    /// types it in the SQL of its source: (connection, schema, name).
+    CopyName(u64, String, String),
+    /// A statement of a table written in the console: (connection,
+    /// database, schema, table, which). Its structure is read first if
+    /// it is not known.
+    TableSql(u64, String, String, String, SqlTemplate),
+    TableSqlRead(TableKey, SqlTemplate, Done<protocol::Structure>),
+    /// A text of SQL shown whole (the definition of a trigger): (title,
+    /// text).
+    ShowText(String, String),
     /// The import window: open it for a table, the columns were read, choose
     /// the file, the file was read, its options, where a field goes, go,
     /// done, close.
@@ -383,6 +397,14 @@ pub enum DbMsg {
 
 /// A table: connection, database, schema, table.
 pub type TableKey = (u64, String, String, String);
+
+/// A statement of a table to start from, written in the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlTemplate {
+    Select,
+    Insert,
+    Update,
+}
 
 /// A node of the tree, for the actions shown under it.
 #[derive(Debug, Clone, PartialEq, Eq)]

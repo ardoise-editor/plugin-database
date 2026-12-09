@@ -358,6 +358,110 @@ pub fn links(
     out
 }
 
+/// The name of a table as one types it: between quotes only when it has to
+/// be, without the schema in SQLite.
+pub fn typed_name(dialect: Dialect, schema: &str, name: &str) -> String {
+    let quoted = |n: &str| super::completion::quoted(n, dialect);
+    if dialect == Dialect::Sqlite || schema.is_empty() {
+        quoted(name)
+    } else {
+        format!("{}.{}", quoted(schema), quoted(name))
+    }
+}
+
+/// The parameter a column is given in a statement to fill in (`:name`): the
+/// console asks its value when the statement runs.
+fn param(column: &str) -> String {
+    let name: String = column
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(":{name}")
+}
+
+/// The columns a row is given when it is made: not those the server fills
+/// (generated, identity always, a sequence).
+fn filled(s: &Structure) -> Vec<&super::protocol::ColumnDef> {
+    s.columns
+        .iter()
+        .filter(|c| {
+            !c.generated
+                && c.identity != "a"
+                && !c.default.as_deref().is_some_and(|d| {
+                    d.starts_with("nextval(") || d.eq_ignore_ascii_case("auto_increment")
+                })
+        })
+        .collect()
+}
+
+/// The rows of a table, to start a query from.
+pub fn select_template(dialect: Dialect, schema: &str, table: &str) -> String {
+    format!(
+        "SELECT *\nFROM {}\nLIMIT 100;",
+        typed_name(dialect, schema, table)
+    )
+}
+
+/// A row to add, its values to fill in.
+pub fn insert_template(dialect: Dialect, schema: &str, table: &str, s: &Structure) -> String {
+    let name = typed_name(dialect, schema, table);
+    let columns = filled(s);
+    if columns.is_empty() {
+        return format!("INSERT INTO {name} DEFAULT VALUES;");
+    }
+    let names: Vec<String> = columns
+        .iter()
+        .map(|c| super::completion::quoted(&c.name, dialect))
+        .collect();
+    let values: Vec<String> = columns.iter().map(|c| param(&c.name)).collect();
+    format!(
+        "INSERT INTO {name} ({})\nVALUES ({});",
+        names.join(", "),
+        values.join(", ")
+    )
+}
+
+/// A row to change, found by its primary key (else a unique one, else all
+/// its columns).
+pub fn update_template(dialect: Dialect, schema: &str, table: &str, s: &Structure) -> String {
+    let key_of = |kind: ConstraintKind| {
+        s.constraints
+            .iter()
+            .filter(|c| c.kind == kind)
+            .find_map(|c| parse_constraint(kind, &c.definition))
+            .map(|p| list(&p.columns))
+            .filter(|k| !k.is_empty())
+    };
+    let keys = key_of(ConstraintKind::Primary)
+        .or_else(|| key_of(ConstraintKind::Unique))
+        .unwrap_or_else(|| s.columns.iter().map(|c| c.name.clone()).collect());
+    let assign = |c: &str| format!("{} = {}", super::completion::quoted(c, dialect), param(c));
+    let set: Vec<String> = s
+        .columns
+        .iter()
+        .filter(|c| !c.generated && !keys.contains(&c.name))
+        .map(|c| assign(&c.name))
+        .collect();
+    let set = if set.is_empty() {
+        keys.iter().map(|k| assign(k)).collect()
+    } else {
+        set
+    };
+    let condition: Vec<String> = keys.iter().map(|k| assign(k)).collect();
+    format!(
+        "UPDATE {}\nSET {}\nWHERE {};",
+        typed_name(dialect, schema, table),
+        set.join(",\n    "),
+        condition.join(" AND ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +477,64 @@ mod tests {
             generated: false,
             comment: String::new(),
         }
+    }
+
+    #[test]
+    fn a_table_gives_a_query_a_row_to_add_and_one_to_change_to_fill_in() {
+        let mut id = col("id", "integer", false);
+        id.default = Some("nextval('orders_id_seq'::regclass)".into());
+        let mut net = col("net", "numeric", true);
+        net.generated = true;
+        net.default = Some("total * 0.8".into());
+        let s = Structure {
+            columns: vec![
+                id,
+                col("customer_id", "integer", false),
+                col("Total Due", "numeric", true),
+                net,
+            ],
+            constraints: vec![ConstraintDef {
+                name: "orders_pkey".into(),
+                kind: ConstraintKind::Primary,
+                definition: "PRIMARY KEY (id)".into(),
+            }],
+            indexes: Vec::new(),
+            comment: String::new(),
+            referenced_by: Vec::new(),
+            extra: Default::default(),
+        };
+        let pg = Dialect::Postgres;
+        assert_eq!(
+            select_template(pg, "public", "orders"),
+            "SELECT *\nFROM public.orders\nLIMIT 100;"
+        );
+        // What the server fills (a sequence, a generated column) is left out;
+        // a name that needs quotes has them, its parameter is a plain word.
+        assert_eq!(
+            insert_template(pg, "public", "orders", &s),
+            "INSERT INTO public.orders (customer_id, \"Total Due\")\nVALUES (:customer_id, :total_due);"
+        );
+        // Found by its key, which is not changed.
+        assert_eq!(
+            update_template(pg, "public", "orders", &s),
+            "UPDATE public.orders\nSET customer_id = :customer_id,\n    \"Total Due\" = :total_due\nWHERE id = :id;"
+        );
+        // SQLite: no schema; MySQL: its quotes.
+        assert_eq!(
+            select_template(Dialect::Sqlite, "main", "Order"),
+            "SELECT *\nFROM \"Order\"\nLIMIT 100;"
+        );
+        assert_eq!(typed_name(Dialect::Mysql, "shop", "Order"), "shop.`Order`");
+        // Without a key, the row is found by all its columns.
+        let keyless = Structure {
+            columns: vec![col("a", "text", true), col("b", "text", true)],
+            constraints: Vec::new(),
+            ..s.clone()
+        };
+        assert_eq!(
+            update_template(pg, "public", "t", &keyless),
+            "UPDATE public.t\nSET a = :a,\n    b = :b\nWHERE a = :a AND b = :b;"
+        );
     }
 
     fn structure() -> Structure {

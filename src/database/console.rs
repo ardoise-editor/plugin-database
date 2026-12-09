@@ -94,9 +94,9 @@ pub struct Console {
     /// click away): a log of a thousand entries is not a thousand widgets.
     pub log_limit: usize,
     pub editor: text_editor::Content,
-    /// The line of a statement just written at the end (from the tree, the
-    /// health…): the editor puts its cursor there, so it is in sight. None
-    /// once the text is typed in.
+    /// The last line of a statement just written at the end (from the tree,
+    /// the health…): the editor puts its cursor there, so it is in sight.
+    /// None once the text is typed in.
     pub reveal: Option<usize>,
     /// The connection the queries run on.
     pub connection: Option<u64>,
@@ -526,8 +526,11 @@ impl Console {
                 "\n".repeat(2usize.saturating_sub(newlines))
             )
         };
-        let text = format!("{separator}{};\n", sql.trim().trim_end_matches(';'));
-        self.reveal = Some(format!("{written}{separator}").matches('\n').count());
+        let statement = format!("{};", sql.trim().trim_end_matches(';'));
+        // Its last line: the editor scrolls to it, the lines above in sight.
+        let first = format!("{written}{separator}").matches('\n').count();
+        self.reveal = Some(first + statement.matches('\n').count());
+        let text = format!("{separator}{statement}\n");
         self.editor
             .perform(Action::Edit(Edit::Paste(std::sync::Arc::new(text))));
     }
@@ -1296,5 +1299,8 @@ mod dialect_split_tests {
         console.editor = text_editor::Content::new();
         console.append_query("SELECT 3");
         assert_eq!(console.reveal, Some(0));
+        // On several lines: the last one, the others above it in sight.
+        console.append_query("UPDATE t\nSET a = :a\nWHERE id = :id");
+        assert_eq!(console.reveal, Some(4));
     }
 }

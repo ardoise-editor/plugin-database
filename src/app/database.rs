@@ -1195,6 +1195,10 @@ impl App {
             | DbMsg::HealthToConsole(_)
             | DbMsg::ObjectToConsole(..)
             | DbMsg::CopyText(_)
+            | DbMsg::CopyName(..)
+            | DbMsg::TableSql(..)
+            | DbMsg::TableSqlRead(..)
+            | DbMsg::ShowText(..)
             | DbMsg::ImportOpen(..)
             | DbMsg::ImportStructure(_)
             | DbMsg::ImportPick
@@ -1656,7 +1660,11 @@ impl App {
                 }
                 let dialect = self.db.console.dialect;
                 let prefix = match (dialect, analyze) {
-                    (database::protocol::Dialect::Postgres, true) => "EXPLAIN (ANALYZE, BUFFERS) ",
+                    // In JSON: read as a tree, with what each step takes.
+                    (database::protocol::Dialect::Postgres, true) => {
+                        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+                    }
+                    (database::protocol::Dialect::Postgres, false) => "EXPLAIN (FORMAT JSON) ",
                     (
                         database::protocol::Dialect::Mysql | database::protocol::Dialect::Duckdb,
                         true,
@@ -1801,6 +1809,7 @@ impl App {
             | DbMsg::ShowDiagram(..)
             | DbMsg::DiagramLoaded(..)
             | DbMsg::CopyDiagram
+            | DbMsg::PlanToggle(_)
             | DbMsg::OpenRelated(..)) => self.db_tree_message(msg),
             DbMsg::Altered(altered) => self.admin_altered(*altered),
             DbMsg::ClearLog => {
@@ -2037,9 +2046,27 @@ impl App {
                             }
                         });
                         // A SELECT shows its rows in a tab, like a table does;
-                        // the rest says what it did in the log.
+                        // the rest says what it did in the log. A plan shows
+                        // as a tree, in a tab of its own.
+                        let dialect = self.db.console.dialect;
+                        let mut plans = Vec::new();
                         for result in ran.results.iter().filter(|r| r.has_rows).take(10) {
-                            tasks.push(self.db_open_result(conn, result));
+                            match database::plan::read(dialect, result) {
+                                Some(plan) => plans.push(plan),
+                                None => tasks.push(self.db_open_result(conn, result)),
+                            }
+                        }
+                        if !plans.is_empty() {
+                            let view = database::plan::PlanView {
+                                plans,
+                                folded: Default::default(),
+                            };
+                            let title = crate::ui::plan_title(&view);
+                            self.plan = Some(view);
+                            tasks.push(Task::effect(super::Effect::OpenTab(
+                                crate::ui::PLAN.into(),
+                                title,
+                            )));
                         }
                         if let (Some((index, _)), Some(position)) = (&ran.failed, ran.position) {
                             if let Some(sql) = self.db.console.running_sql.get(*index).cloned() {

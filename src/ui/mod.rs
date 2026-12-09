@@ -25,6 +25,16 @@ use crate::app::{App, Effect, Message, Window};
 use crate::database::DbMsg;
 
 pub const DIAGRAM: &str = "diagram";
+pub const PLAN: &str = "plan";
+
+/// The title of the tab of a plan: measured or only estimated.
+pub fn plan_title(view: &crate::database::plan::PlanView) -> String {
+    if view.measured() {
+        t!("db.plan_measured_title").to_string()
+    } else {
+        t!("db.plan_title").to_string()
+    }
+}
 /// The tabs of the windows of the tool (one each, open while it is).
 pub const DIALOG: &str = "connection";
 pub const DESIGNER: &str = "designer";
@@ -457,7 +467,7 @@ impl Shared {
         // The windows are popins over the editor, but the diagram, which is
         // read and compared with the tables, stays a tab.
         for (id, title, (icon, subtitle)) in opens {
-            let _ = if id == DIAGRAM {
+            let _ = if id == DIAGRAM || id == PLAN {
                 self.host.open_tab(&id, title)
             } else {
                 self.host.open_dialog_with(&id, title, icon, subtitle)
@@ -567,6 +577,11 @@ fn windows(app: &App) -> Vec<(&'static str, String, bool)> {
             }),
             app.diagram.is_some(),
         ),
+        (
+            PLAN,
+            app.plan.as_ref().map(plan_title).unwrap_or_default(),
+            app.plan.is_some(),
+        ),
     ]
 }
 
@@ -580,6 +595,7 @@ fn window(ui: &mut Ui, app: &App, id: &str) -> Option<Node> {
         BACKUP => Some(admin::backup(ui, app.db.backup.as_ref()?)),
         TEXT => Some(admin::small(ui, &app.db)),
         DIAGRAM => Some(admin::diagram(ui, app.diagram.as_ref()?)),
+        PLAN => Some(admin::plan(ui, app.plan.as_ref()?)),
         _ => None,
     }
 }
@@ -595,6 +611,7 @@ fn window_of(id: &str) -> Option<Window> {
         BACKUP => Window::Backup,
         TEXT => Window::Text,
         DIAGRAM => Window::Diagram,
+        PLAN => Window::Plan,
         _ => return None,
     })
 }

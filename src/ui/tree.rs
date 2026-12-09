@@ -10,7 +10,7 @@ use ardoise_plugin::ui::{
 use super::Ui;
 use crate::app::App;
 use crate::database::protocol::{Dialect, Kind};
-use crate::database::{DbMsg, Picked, Tree};
+use crate::database::{DbMsg, Picked, SqlTemplate, Tree};
 
 fn glyph(kind: Kind) -> &'static str {
     match kind {
@@ -109,27 +109,36 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             );
                             // What the table is made of, read when it opens.
                             let shown: Vec<TreeItem> = match state.structures.get(&table_key) {
-                                Some(structure) => structure_lines(structure)
-                                    .into_iter()
-                                    .map(|(g, label, detail)| {
-                                        let line = ui
-                                            .tree_item(
-                                                label,
-                                                DbMsg::Picked(Picked::Table(
-                                                    id,
-                                                    database.name.clone(),
-                                                    schema.name.clone(),
-                                                    table.name.clone(),
-                                                    table.kind,
-                                                )),
-                                            )
-                                            .icon(g);
-                                        match detail {
-                                            Some(d) => line.detail(d),
-                                            None => line,
-                                        }
-                                    })
-                                    .collect(),
+                                Some(structure) => {
+                                    let mut lines: Vec<TreeItem> = structure_lines(structure)
+                                        .into_iter()
+                                        .map(|(g, label, detail)| {
+                                            let line = ui
+                                                .tree_item(
+                                                    label,
+                                                    DbMsg::Picked(Picked::Table(
+                                                        id,
+                                                        database.name.clone(),
+                                                        schema.name.clone(),
+                                                        table.name.clone(),
+                                                        table.kind,
+                                                    )),
+                                                )
+                                                .icon(g);
+                                            match detail {
+                                                Some(d) => line.detail(d),
+                                                None => line,
+                                            }
+                                        })
+                                        .collect();
+                                    lines.extend(trigger_items(
+                                        ui,
+                                        &table_key,
+                                        structure,
+                                        connection.dialect,
+                                    ));
+                                    lines
+                                }
                                 None => Vec::new(),
                             };
                             let picked = Picked::Table(
@@ -387,12 +396,11 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
     // A function, a sequence, a type: its name, and the statement that
     // drops it, written in the console to be read before it is run.
     let object = |conn: u64, database: String, schema: &str, name: &str, drop: String| {
-        let qualified = format!("{}.{}", quoted(schema), quoted(name));
         vec![
             action(
                 t!("db.copy_object_name"),
                 Some("copy"),
-                DbMsg::CopyText(qualified),
+                DbMsg::CopyName(conn, schema.to_string(), name.to_string()),
             ),
             action(
                 t!("db.drop_to_console"),
@@ -419,9 +427,16 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
             vec![first, vec![drop]]
         }
         Picked::Sequence(id, database, schema, name) => {
-            let drop = format!("DROP SEQUENCE {}.{};", quoted(&schema), quoted(&name));
-            let mut both = object(id, database, &schema, &name, drop);
+            let sequence = format!("{}.{}", quoted(&schema), quoted(&name));
+            let drop = format!("DROP SEQUENCE {sequence};");
+            let mut both = object(id, database.clone(), &schema, &name, drop);
             let drop = both.pop().expect("drop");
+            // Back to its first value: written, to be read before it runs.
+            both.push(action(
+                t!("db.sequence_restart"),
+                Some("rotate-ccw"),
+                DbMsg::ObjectToConsole(id, database, format!("ALTER SEQUENCE {sequence} RESTART;")),
+            ));
             vec![both, vec![drop]]
         }
         Picked::Type(id, database, schema, name) => {
@@ -556,6 +571,18 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
                 DbMsg::AskDrop(a, b.clone(), c.clone(), d.clone(), kind),
             )
             .danger();
+            // From the table to the console: a query to start from, and its
+            // name to type it elsewhere.
+            let new_query = action(
+                t!("db.table_new_query"),
+                Some("terminal"),
+                DbMsg::TableSql(a, b.clone(), c.clone(), d.clone(), SqlTemplate::Select),
+            );
+            let copy_name = action(
+                t!("db.copy_object_name"),
+                Some("copy"),
+                DbMsg::CopyName(a, c.clone(), d.clone()),
+            );
             if kind != Kind::Table {
                 return vec![
                     vec![
@@ -567,6 +594,7 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
                         )
                         .bar(),
                     ],
+                    vec![new_query, copy_name],
                     vec![drop],
                 ];
             }
@@ -585,6 +613,20 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
                         DbMsg::ShowDdl(a, b.clone(), c.clone(), d.clone()),
                     )
                     .bar(),
+                ],
+                vec![
+                    new_query,
+                    action(
+                        t!("db.table_insert"),
+                        Some("file-plus"),
+                        DbMsg::TableSql(a, b.clone(), c.clone(), d.clone(), SqlTemplate::Insert),
+                    ),
+                    action(
+                        t!("db.table_update"),
+                        Some("text-cursor-input"),
+                        DbMsg::TableSql(a, b.clone(), c.clone(), d.clone(), SqlTemplate::Update),
+                    ),
+                    copy_name,
                 ],
                 vec![
                     action(
@@ -645,7 +687,12 @@ pub(super) fn menu_of<T>(
 
 /// The right-click menu of a node.
 fn menu(ui: &mut Ui, picked: &Picked) -> Vec<MenuItem> {
-    menu_of(groups(picked), |a| {
+    menu_from(ui, groups(picked))
+}
+
+/// The items of a menu, from its groups of actions.
+fn menu_from(ui: &mut Ui, groups: Vec<Vec<Action>>) -> Vec<MenuItem> {
+    menu_of(groups, |a| {
         let mut item = MenuItem::new(a.label, ui.act(a.msg));
         if let Some(icon) = a.icon {
             item = item.icon(icon);
@@ -686,6 +733,79 @@ fn bar(ui: &mut Ui, app: &App, picked: &Picked) -> Node {
     tools.push(fill());
     tools.push(text(t!("db.tree_hint").to_string()).style(TextStyle::Muted));
     column([text(name).style(TextStyle::Mono), row(tools).spacing(2.0)]).spacing(4.0)
+}
+
+/// A trigger as the tree says it: its name, and when it fires (`BEFORE
+/// UPDATE`), read from its definition.
+fn trigger_parts(definition: &str) -> Option<(String, String)> {
+    let upper = definition.to_ascii_uppercase();
+    let at = upper.find("TRIGGER ")? + "TRIGGER ".len();
+    let rest = definition[at..].trim_start();
+    let (name, after) = match rest.chars().next()? {
+        quote @ ('"' | '`') => {
+            let end = rest[1..].find(quote)? + 1;
+            (rest[1..end].to_string(), &rest[end + 1..])
+        }
+        _ => {
+            let end = rest.find(char::is_whitespace)?;
+            (rest[..end].to_string(), &rest[end..])
+        }
+    };
+    let on = after.to_ascii_uppercase().find(" ON ")?;
+    let when = after[..on].split_whitespace().collect::<Vec<_>>().join(" ");
+    Some((name, when))
+}
+
+/// The triggers of a table, under it: a click shows the definition, the
+/// menu writes the statement that drops it in the console.
+fn trigger_items(
+    ui: &mut Ui,
+    key: &crate::database::TableKey,
+    structure: &crate::database::protocol::Structure,
+    dialect: Dialect,
+) -> Vec<TreeItem> {
+    let (conn, database, schema, table) = key;
+    structure
+        .extra
+        .triggers
+        .iter()
+        .filter_map(|definition| {
+            let (name, when) = trigger_parts(definition)?;
+            let quoted = crate::database::completion::quoted(&name, dialect);
+            let drop = match dialect {
+                Dialect::Postgres => format!(
+                    "DROP TRIGGER {quoted} ON {};",
+                    crate::database::ddl::typed_name(dialect, schema, table)
+                ),
+                Dialect::Mysql => format!(
+                    "DROP TRIGGER {};",
+                    crate::database::ddl::typed_name(dialect, schema, &name)
+                ),
+                _ => format!("DROP TRIGGER {quoted};"),
+            };
+            let show = DbMsg::ShowText(name.clone(), definition.clone());
+            let groups = vec![
+                vec![action(
+                    t!("db.show_definition"),
+                    Some("code-xml"),
+                    show.clone(),
+                )],
+                vec![action(
+                    t!("db.drop_to_console"),
+                    Some("trash-2"),
+                    DbMsg::ObjectToConsole(*conn, database.clone(), drop),
+                )
+                .danger()],
+            ];
+            let menu = menu_from(ui, groups);
+            let item = ui.tree_item(name, show).icon("zap").detail(format!(
+                "{} · {}",
+                t!("db.tree_trigger"),
+                when.to_lowercase()
+            ));
+            Some(item.menu(menu))
+        })
+        .collect()
 }
 
 /// What a table is made of, as lines of the tree: a glyph, the name, and
@@ -893,6 +1013,46 @@ mod tests {
     }
 
     #[test]
+    fn the_triggers_of_a_table_are_under_it_with_their_definition_and_drop() {
+        let (mut app, id) = app();
+        let key = (
+            id,
+            "shop".to_string(),
+            "public".to_string(),
+            "items".to_string(),
+        );
+        let definition =
+            "CREATE TRIGGER touch_items BEFORE INSERT OR UPDATE ON public.items FOR EACH ROW EXECUTE FUNCTION touch()";
+        app.db.structures.get_mut(&key).unwrap().extra.triggers = vec![definition.into()];
+        let mut ui = Ui::new(true);
+        let rows = rows(&view(&mut ui, &app));
+        let line = row_of(&rows, "touch_items");
+        assert_eq!(
+            line.detail.as_deref(),
+            Some(format!("{} · before insert or update", t!("db.tree_trigger")).as_str())
+        );
+        let sent: Vec<DbMsg> = line
+            .menu
+            .iter()
+            .filter(|m| !m.separator)
+            .map(|m| picked(&ui, line, m))
+            .collect();
+        assert!(matches!(&sent[0], DbMsg::ShowText(n, d) if n == "touch_items" && d == definition));
+        assert!(matches!(&sent[1], DbMsg::ObjectToConsole(i, d, sql)
+            if *i == id && d == "shop" && sql == "DROP TRIGGER touch_items ON public.items;"));
+        assert!(line.menu.last().unwrap().danger);
+        // A name between quotes, and how MySQL writes them.
+        assert_eq!(
+            trigger_parts("CREATE TRIGGER \"Audit It\" AFTER DELETE ON t FOR EACH ROW BEGIN END"),
+            Some(("Audit It".into(), "AFTER DELETE".into()))
+        );
+        assert_eq!(
+            trigger_parts("CREATE DEFINER=`root`@`%` TRIGGER `stamp` BEFORE UPDATE ON `t` FOR EACH ROW SET NEW.at = NOW()"),
+            Some(("stamp".into(), "BEFORE UPDATE".into()))
+        );
+    }
+
+    #[test]
     fn a_function_a_sequence_a_type_have_a_menu_too() {
         let (mut app, id) = app();
         if let Some(Tree::Loaded(databases)) = app.db.trees.get_mut(&id) {
@@ -924,15 +1084,20 @@ mod tests {
         assert!(
             matches!(&routine[0], DbMsg::ShowFunction(_, _, _, n, a) if n == "total_of" && a == "integer")
         );
-        assert!(matches!(&routine[1], DbMsg::CopyText(t) if t == "public.total_of"));
+        assert!(
+            matches!(&routine[1], DbMsg::CopyName(i, s, n) if *i == id && s == "public" && n == "total_of")
+        );
         assert!(matches!(&routine[2], DbMsg::ObjectToConsole(i, d, sql)
             if *i == id && d == "shop" && sql == "DROP FUNCTION public.total_of(integer);"));
         let sequence = sent("invoice_number");
+        // Back to its first value, written in the console to be read.
         assert!(matches!(&sequence[1], DbMsg::ObjectToConsole(_, _, sql)
+            if sql == "ALTER SEQUENCE public.invoice_number RESTART;"));
+        assert!(matches!(&sequence[2], DbMsg::ObjectToConsole(_, _, sql)
             if sql == "DROP SEQUENCE public.invoice_number;"));
         // A name that needs quotes has them.
         let kind = sent("Mood");
-        assert!(matches!(&kind[0], DbMsg::CopyText(t) if t == "public.\"Mood\""));
+        assert!(matches!(&kind[0], DbMsg::CopyName(_, _, n) if n == "Mood"));
         assert!(matches!(&kind[1], DbMsg::ObjectToConsole(_, _, sql)
             if sql == "DROP TYPE public.\"Mood\";"));
     }
@@ -956,7 +1121,7 @@ mod tests {
         let items = row_of(&rows, "items");
         let labels: Vec<&str> = items.menu.iter().map(|m| m.label.as_str()).collect();
         assert_eq!(labels[0], t!("db.table_open"));
-        assert_eq!(labels.iter().filter(|l| l.is_empty()).count(), 3);
+        assert_eq!(labels.iter().filter(|l| l.is_empty()).count(), 4);
         // Each item sends what the old buttons sent.
         let sent: Vec<DbMsg> = items
             .menu
@@ -973,9 +1138,15 @@ mod tests {
             matches!(&sent[0], DbMsg::OpenTable(i, a, b, c) if (*i, a, b, c) == (id, &d, &s, &t))
         );
         assert!(matches!(sent[1], DbMsg::OpenDesigner(..)));
-        assert!(matches!(sent[4], DbMsg::SeedOpen(..)));
-        assert!(matches!(sent[7], DbMsg::AskEmpty(..)));
-        assert!(matches!(sent[8], DbMsg::AskDrop(_, _, _, _, Kind::Table)));
+        // From the table to the console: a query, a row to add or change,
+        // and its name.
+        assert!(matches!(sent[3], DbMsg::TableSql(.., SqlTemplate::Select)));
+        assert!(matches!(sent[4], DbMsg::TableSql(.., SqlTemplate::Insert)));
+        assert!(matches!(sent[5], DbMsg::TableSql(.., SqlTemplate::Update)));
+        assert!(matches!(&sent[6], DbMsg::CopyName(_, s, t) if s == "public" && t == "items"));
+        assert!(matches!(sent[8], DbMsg::SeedOpen(..)));
+        assert!(matches!(sent[11], DbMsg::AskEmpty(..)));
+        assert!(matches!(sent[12], DbMsg::AskDrop(_, _, _, _, Kind::Table)));
         // A view: open, its definition, then drop it.
         let totals = row_of(&rows, "totals");
         let sent: Vec<DbMsg> = totals
@@ -988,7 +1159,8 @@ mod tests {
             sent[1],
             DbMsg::ShowDefinition(_, _, _, _, Kind::View)
         ));
-        assert!(matches!(sent[2], DbMsg::AskDrop(_, _, _, _, Kind::View)));
+        assert!(matches!(sent[2], DbMsg::TableSql(.., SqlTemplate::Select)));
+        assert!(matches!(sent[4], DbMsg::AskDrop(_, _, _, _, Kind::View)));
         let source = row_of(&rows, "Test");
         assert!(matches!(
             picked(&ui, source, &source.menu[0]),

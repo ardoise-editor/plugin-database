@@ -35,6 +35,7 @@ pub enum Window {
     /// A text, the linked rows, a new schema, a question, an SSH key.
     Text,
     Diagram,
+    Plan,
 }
 
 /// The table a tab of the editor shows, kept from one run to the next: the
@@ -104,6 +105,8 @@ pub struct App {
     /// The text the diagram of a schema is copied as (Mermaid), and its
     /// picture, while its tab is open.
     pub diagram: Option<crate::database::diagram::Shown>,
+    /// The plans of the statements explained last, in their tab.
+    pub plan: Option<crate::database::plan::PlanView>,
 }
 
 impl App {
@@ -121,6 +124,7 @@ impl App {
             mod_alt: false,
             effects: Vec::new(),
             diagram: None,
+            plan: None,
         }
     }
 
@@ -183,6 +187,7 @@ impl App {
                 true
             }
             Window::Diagram => self.diagram.take().is_some(),
+            Window::Plan => self.plan.take().is_some(),
         }
     }
 

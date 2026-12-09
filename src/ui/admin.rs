@@ -1570,3 +1570,114 @@ pub fn diagram(ui: &mut Ui, shown: &crate::database::diagram::Shown) -> Node {
     .spacing(8.0)
     .padding(12.0)
 }
+
+// ─── Plan ──────────────────────────────────────────────────────────────────
+
+/// The share from which a step is said to weigh (its badge in orange).
+const HEAVY: f64 = 0.25;
+
+/// The picto of a step, by what it does.
+fn plan_icon(label: &str) -> &'static str {
+    let l = label.to_lowercase();
+    if l.contains("index") {
+        "key-round"
+    } else if l.contains("scan") || l.contains("search") {
+        "table-2"
+    } else if l.contains("join") || l.contains("nested loop") {
+        "git-merge"
+    } else if l.contains("sort") {
+        "arrow-down-up"
+    } else if l.contains("aggregate") || l.contains("group") {
+        "layers"
+    } else if l.contains("hash") {
+        "hash"
+    } else if l.contains("limit") {
+        "minus"
+    } else {
+        "circle-dot"
+    }
+}
+
+fn plan_items(
+    ui: &mut Ui,
+    view: &crate::database::plan::PlanView,
+    nodes: &[crate::database::plan::PlanNode],
+    place: &str,
+) -> Vec<ardoise_plugin::ui::TreeItem> {
+    use ardoise_plugin::ui::Tone;
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| {
+            let place = format!("{place}/{i}");
+            let toggle = DbMsg::PlanToggle(place.clone());
+            let mut item = ui
+                .tree_item(node.label.clone(), toggle.clone())
+                .icon(plan_icon(&node.label));
+            if !node.detail.is_empty() {
+                item = item.detail(node.detail.clone());
+            }
+            // Its own share of the whole: in orange when it weighs.
+            if let Some(share) = node.share.filter(|s| *s >= 0.01) {
+                let tone = if share >= HEAVY {
+                    Tone::Warn
+                } else {
+                    Tone::Quiet
+                };
+                item = item.status(format!("{:.0} %", share * 100.0), tone);
+            }
+            let mut children: Vec<ardoise_plugin::ui::TreeItem> = node
+                .notes
+                .iter()
+                .map(|(what, value)| {
+                    let note = ui
+                        .tree_item(value.clone(), DbMsg::PlanToggle(place.clone()))
+                        .icon("funnel");
+                    if what.is_empty() {
+                        note
+                    } else {
+                        note.detail(what.clone())
+                    }
+                })
+                .collect();
+            children.extend(plan_items(ui, view, &node.children, &place));
+            if !children.is_empty() {
+                ui.on_toggle(&item, toggle);
+                item = item
+                    .expandable()
+                    .expanded(!view.folded.contains(&place))
+                    .children(children);
+            }
+            item
+        })
+        .collect()
+}
+
+/// The plans of the statements explained: each step in a tree, what it
+/// takes and its own share of the whole.
+pub fn plan(ui: &mut Ui, view: &crate::database::plan::PlanView) -> Node {
+    let mut body = vec![row([
+        heading(super::plan_title(view)),
+        fill(),
+        ui.tool(t!("db.plan_copy").to_string(), DbMsg::CopyText(view.raw())),
+    ])
+    .spacing(8.0)];
+    let mut items = Vec::new();
+    for (i, plan) in view.plans.iter().enumerate() {
+        body.push(text(super::console::one_line(&plan.sql)).style(TextStyle::Mono));
+        if !plan.summary.is_empty() {
+            body.push(muted(plan.summary.join(" · ")));
+        }
+        let nodes = plan_items(ui, view, &plan.nodes, &i.to_string());
+        if view.plans.len() == 1 {
+            items = nodes;
+        } else {
+            body.push(ardoise_plugin::ui::tree(format!("plan{i}"), nodes));
+        }
+    }
+    if view.plans.len() == 1 {
+        body.push(scroll(ardoise_plugin::ui::tree("plan", items)));
+        return column(body).spacing(8.0).padding(12.0);
+    }
+    scroll(column(body).spacing(8.0).padding(12.0))
+}

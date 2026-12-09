@@ -3,6 +3,7 @@
 use super::Task;
 
 use super::{App, Message};
+use crate::database::ddl;
 use crate::database::import::{self, Format};
 use crate::database::{
     self, Backup, BackupFlag, CopyField, CopyTable, DbMsg, HealthTab, HealthView, Import, TableRef,
@@ -315,6 +316,56 @@ impl App {
                 Task::batch([on, into, write])
             }
             DbMsg::CopyText(text) => crate::task::copy(text),
+            DbMsg::CopyName(conn, schema, name) => {
+                let dialect = self
+                    .db
+                    .connection(conn)
+                    .map(|c| c.dialect)
+                    .unwrap_or_default();
+                crate::task::copy(ddl::typed_name(dialect, &schema, &name))
+            }
+            DbMsg::TableSql(conn, database, schema, table, which) => {
+                let key = (conn, database, schema, table);
+                if which == database::SqlTemplate::Select {
+                    return self.db_table_sql(key, which, None);
+                }
+                if let Some(structure) = self.db.structures.get(&key).cloned() {
+                    return self.db_table_sql(key, which, Some(&structure));
+                }
+                let Some(params) = self.db_params(key.0, false) else {
+                    return self.db_ask_password(key.0);
+                };
+                let table = database::TableRef {
+                    database: key.1.clone(),
+                    schema: key.2.clone(),
+                    table: key.3.clone(),
+                };
+                Task::perform(database::structure(params, table), move |done| {
+                    Message::Db(DbMsg::TableSqlRead(key.clone(), which, done))
+                })
+            }
+            DbMsg::TableSqlRead(key, which, done) => {
+                let log = self.db_log(key.0, &done.executed);
+                match done.result {
+                    Ok(structure) => {
+                        self.db.structures.insert(key.clone(), structure.clone());
+                        Task::batch([log, self.db_table_sql(key, which, Some(&structure))])
+                    }
+                    Err(error) => {
+                        self.set_status(error, true);
+                        log
+                    }
+                }
+            }
+            DbMsg::ShowText(title, text) => {
+                self.db.text = Some(database::TextView {
+                    title,
+                    text,
+                    sql: true,
+                    image: None,
+                });
+                Task::none()
+            }
             DbMsg::HealthToConsole(sql) => {
                 self.db.console.append_query(&sql);
                 self.db.console.save();
@@ -913,6 +964,31 @@ impl App {
                 Box::new(DbMsg::RolesLoaded(done)),
             ))
         })
+    }
+
+    /// A statement of a table written in the console, on its source.
+    fn db_table_sql(
+        &mut self,
+        key: database::TableKey,
+        which: database::SqlTemplate,
+        structure: Option<&database::protocol::Structure>,
+    ) -> Task<Message> {
+        let dialect = self
+            .db
+            .connection(key.0)
+            .map(|c| c.dialect)
+            .unwrap_or_default();
+        let (schema, table) = (&key.2, &key.3);
+        let sql = match (which, structure) {
+            (database::SqlTemplate::Insert, Some(s)) => {
+                ddl::insert_template(dialect, schema, table, s)
+            }
+            (database::SqlTemplate::Update, Some(s)) => {
+                ddl::update_template(dialect, schema, table, s)
+            }
+            _ => ddl::select_template(dialect, schema, table),
+        };
+        self.db_message(DbMsg::ObjectToConsole(key.0, key.1, sql))
     }
 
     /// Reads the sessions of the server, if their tab is the one on show.

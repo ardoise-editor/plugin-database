@@ -91,6 +91,14 @@ impl App {
                 }
                 Task::none()
             }
+            DbMsg::PlanToggle(place) => {
+                if let Some(plan) = self.plan.as_mut() {
+                    if !plan.folded.remove(&place) {
+                        plan.folded.insert(place);
+                    }
+                }
+                Task::none()
+            }
             DbMsg::CopyDiagram => {
                 let Some(text) = self.diagram.as_ref().map(|d| d.mermaid.clone()) else {
                     return Task::none();

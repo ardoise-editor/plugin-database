@@ -2743,3 +2743,132 @@ fn the_numbers_of_the_tables_arriving_do_not_take_the_roles_for_read() {
     assert!(app.db.health.as_ref().unwrap().loading);
     assert!(!shown(&app).contains(&loading));
 }
+
+#[test]
+fn a_table_writes_its_query_its_insert_and_its_update_in_the_console() {
+    use crate::database::protocol::{ColumnDef, ConstraintDef, ConstraintKind, Structure};
+    use crate::database::{Done, SqlTemplate};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    let console = |app: &App| app.db.console.editor.text();
+    let ask = |which| {
+        Message::Db(DbMsg::TableSql(
+            id,
+            "shop".into(),
+            "public".into(),
+            "items".into(),
+            which,
+        ))
+    };
+    app.db.console.editor = crate::text_editor::Content::new();
+    let _ = app.update(ask(SqlTemplate::Select));
+    assert!(console(&app).contains("SELECT *\nFROM public.items\nLIMIT 100;"));
+    assert_eq!(app.db.console.connection, Some(id));
+    // An INSERT needs the columns: they are read first.
+    let key = (
+        id,
+        "shop".to_string(),
+        "public".to_string(),
+        "items".to_string(),
+    );
+    app.db.structures.remove(&key);
+    let _ = app.update(ask(SqlTemplate::Insert));
+    assert!(
+        !console(&app).contains("INSERT"),
+        "not before the columns are read"
+    );
+    let column = |name: &str| ColumnDef {
+        name: name.into(),
+        kind: "text".into(),
+        nullable: true,
+        default: None,
+        identity: String::new(),
+        generated: false,
+        comment: String::new(),
+    };
+    let structure = Structure {
+        columns: vec![column("id"), column("label")],
+        constraints: vec![ConstraintDef {
+            name: "items_pkey".into(),
+            kind: ConstraintKind::Primary,
+            definition: "PRIMARY KEY (id)".into(),
+        }],
+        indexes: Vec::new(),
+        comment: String::new(),
+        referenced_by: Vec::new(),
+        extra: Default::default(),
+    };
+    let _ = app.update(Message::Db(DbMsg::TableSqlRead(
+        key.clone(),
+        SqlTemplate::Insert,
+        Done::ok(structure),
+    )));
+    assert!(console(&app).contains("INSERT INTO public.items (id, label)\nVALUES (:id, :label);"));
+    // Known now: the UPDATE is written at once.
+    let _ = app.update(ask(SqlTemplate::Update));
+    assert!(console(&app).contains("UPDATE public.items\nSET label = :label\nWHERE id = :id;"));
+    // Its name, as typed in its SQL.
+    let task = app.update(Message::Db(DbMsg::CopyName(
+        id,
+        "public".into(),
+        "Order".into(),
+    )));
+    let (mut effects, mut futures) = (Vec::new(), Vec::new());
+    task.split(&mut effects, &mut futures);
+    assert_eq!(
+        effects,
+        vec![crate::task::Effect::Copy("public.\"Order\"".into())]
+    );
+}
+
+#[test]
+fn a_plan_is_asked_in_json_and_shown_as_a_tree_in_its_tab() {
+    use crate::database::{Done, QueryResult, Ran};
+    let (mut app, _) = db_app(true);
+    let conn = app.db.connections[0].id;
+    let _ = app.update(Message::Db(DbMsg::ConsoleConnection(conn)));
+    app.db.console.editor = crate::text_editor::Content::with_text("SELECT * FROM items");
+    let _ = app.update(Message::Db(DbMsg::Explain(true)));
+    assert_eq!(
+        app.db.console.running_sql,
+        vec!["EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM items".to_string()]
+    );
+    let json = r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "items",
+        "Alias": "items", "Total Cost": 2.0, "Plan Rows": 3, "Actual Total Time": 0.1,
+        "Actual Rows": 3, "Actual Loops": 1}, "Planning Time": 0.1, "Execution Time": 0.2}]"#;
+    let tabs = app.db_tabs.len();
+    let task = app.update(Message::Db(DbMsg::Ran(
+        conn,
+        Done::ok(Ran {
+            results: vec![QueryResult {
+                sql: app.db.console.running_sql[0].clone(),
+                ms: 1,
+                has_rows: true,
+                columns: vec!["QUERY PLAN".into()],
+                rows: vec![vec![Some(json.into())]],
+                affected: 0,
+                truncated: false,
+                deferred: false,
+            }],
+            failed: None,
+            position: None,
+            in_transaction: false,
+        }),
+    )));
+    // Not a tab of rows: a tab of its own, the plan as a tree.
+    assert_eq!(app.db_tabs.len(), tabs);
+    let (mut effects, mut futures) = (Vec::new(), Vec::new());
+    task.split(&mut effects, &mut futures);
+    assert!(effects.iter().any(|e| matches!(e,
+        crate::task::Effect::OpenTab(id, title) if id == crate::ui::PLAN && *title == t!("db.plan_measured_title"))));
+    let plan = app.plan.as_ref().unwrap();
+    assert_eq!(plan.plans[0].nodes[0].label, "Seq Scan on items");
+    // A step folded, then unfolded.
+    let _ = app.update(Message::Db(DbMsg::PlanToggle("0/0".into())));
+    assert!(app.plan.as_ref().unwrap().folded.contains("0/0"));
+    let _ = app.update(Message::Db(DbMsg::PlanToggle("0/0".into())));
+    assert!(app.plan.as_ref().unwrap().folded.is_empty());
+    // Its window closed: the plan goes.
+    assert!(app.close_window(crate::app::Window::Plan));
+    assert!(app.plan.is_none());
+}
