@@ -22,6 +22,7 @@ impl App {
                     sessions: None,
                     sessions_loading: false,
                     roles: None,
+                    roles_loading: false,
                     database,
                     data: None,
                     loading: true,
@@ -235,7 +236,7 @@ impl App {
                 let conn = self.db.health.as_ref().map(|h| h.conn);
                 let log = conn.map_or_else(Task::none, |c| self.db_log(c, &done.executed));
                 if let Some(view) = self.db.health.as_mut() {
-                    view.loading = false;
+                    view.roles_loading = false;
                     match done.result {
                         Ok(list) => {
                             view.roles = Some(list);
@@ -903,7 +904,7 @@ impl App {
             return self.db_ask_password(conn);
         };
         if let Some(view) = self.db.health.as_mut() {
-            view.loading = true;
+            view.roles_loading = true;
         }
         let window = database::AnswerFor::Health(conn, database.clone());
         Task::perform(database::roles(params, database), move |done| {

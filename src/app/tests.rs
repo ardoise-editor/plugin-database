@@ -2713,3 +2713,33 @@ fn the_numbers_of_the_rows_go_on_from_the_pages_before() {
         .offset = 500;
     assert_eq!(first_row(&app), 500);
 }
+
+#[test]
+fn the_numbers_of_the_tables_arriving_do_not_take_the_roles_for_read() {
+    use crate::database::{AnswerFor, Done, HealthTab};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    let _ = app.update(Message::Db(DbMsg::OpenHealth(id, String::new())));
+    let _ = app.update(Message::Db(DbMsg::HealthTab(HealthTab::Roles)));
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        let view = app.db.health.as_ref().unwrap();
+        serde_json::to_string(&crate::ui::admin::health(&mut ui, view)).unwrap()
+    };
+    let loading = t!("db.loading").to_string();
+    assert!(shown(&app).contains(&loading));
+    // The numbers of the tables come first: the roles are still on their way.
+    let _ = app.update(Message::Db(DbMsg::Answer(
+        AnswerFor::Health(id, String::new()),
+        Box::new(DbMsg::HealthLoaded(Done::ok(Default::default()))),
+    )));
+    assert!(shown(&app).contains(&loading), "the roles still say so");
+    // The roles come: the tables, read again, are not taken for read.
+    let _ = app.update(Message::Db(DbMsg::HealthRefresh));
+    let _ = app.update(Message::Db(DbMsg::Answer(
+        AnswerFor::Health(id, String::new()),
+        Box::new(DbMsg::RolesLoaded(Done::ok(Vec::new()))),
+    )));
+    assert!(app.db.health.as_ref().unwrap().loading);
+    assert!(!shown(&app).contains(&loading));
+}

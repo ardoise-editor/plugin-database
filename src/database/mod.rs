@@ -487,6 +487,9 @@ pub struct HealthView {
     pub sessions_loading: bool,
     /// The roles of the server, read when their tab is shown.
     pub roles: Option<Vec<protocol::RoleInfo>>,
+    /// Their own: the numbers of the tables (`loading`) arriving first
+    /// left the roles blank, and the other way round.
+    pub roles_loading: bool,
     pub database: String,
     pub data: Option<protocol::Health>,
     pub loading: bool,

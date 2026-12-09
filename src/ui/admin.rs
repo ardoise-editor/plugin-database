@@ -666,7 +666,7 @@ fn roles(ui: &mut Ui, view: &HealthView, list: &mut Vec<Node>) {
         DbMsg::HealthToConsole(new_role_statement(view.dialect)),
     ));
     let Some(all) = &view.roles else {
-        list.push(muted(if view.loading {
+        list.push(muted(if view.roles_loading {
             t!("db.loading").to_string()
         } else {
             String::new()
@@ -729,17 +729,26 @@ fn sessions(ui: &mut Ui, view: &HealthView, list: &mut Vec<Node>) {
         list.push(muted(t!("db.sessions_none").to_string()));
         return;
     }
+    // Cells of a width, the same under each title; what a session runs on
+    // a line of its own under it, and stopping it by two pictos: the
+    // buttons in words did not fit, and went on three lines.
+    const ID: f32 = 56.0;
+    const USER: f32 = 80.0;
+    const BASE: f32 = 80.0;
+    const STATE: f32 = 70.0;
+    const SINCE: f32 = 52.0;
+    const BLOCKED: f32 = 84.0;
+    const GAP: f32 = 6.0;
     list.push(
         row([
-            muted(t!("db.sessions_id").to_string()),
-            muted(t!("db.field_user").to_string()),
-            muted(t!("db.field_database").to_string()),
-            muted(t!("db.sessions_state").to_string()),
-            muted(t!("db.sessions_seconds").to_string()),
-            muted(t!("db.sessions_blocked").to_string()),
-            muted(t!("db.sessions_query").to_string()),
+            cell(muted(t!("db.sessions_id").to_string()), ID),
+            cell(muted(t!("db.field_user").to_string()), USER),
+            cell(muted(t!("db.field_database").to_string()), BASE),
+            cell(muted(t!("db.sessions_state").to_string()), STATE),
+            cell(muted(t!("db.sessions_seconds").to_string()), SINCE),
+            cell(muted(t!("db.sessions_blocked").to_string()), BLOCKED),
         ])
-        .spacing(10.0),
+        .spacing(GAP),
     );
     let free = view.running.is_none();
     for s in all {
@@ -762,24 +771,28 @@ fn sessions(ui: &mut Ui, view: &HealthView, list: &mut Vec<Node>) {
         };
         list.push(
             row([
-                text(s.id.to_string()),
-                text(s.user.clone()),
-                text(s.database.clone()),
-                text(s.state.clone()).style(style),
-                text(format!("{} s", s.seconds)).style(style),
-                text(blocked).style(TextStyle::Error),
-                text(query).style(TextStyle::Mono),
-                ui.button_if(
+                cell(text(s.id.to_string()), ID),
+                cell(text(s.user.clone()), USER),
+                cell(text(s.database.clone()), BASE),
+                cell(text(s.state.clone()).style(style), STATE),
+                cell(text(format!("{} s", s.seconds)).style(style), SINCE),
+                cell(text(blocked).style(TextStyle::Error), BLOCKED),
+                ui.icon_tool_if(
+                    "square",
                     t!("db.sessions_stop").to_string(),
                     free.then(|| DbMsg::HealthRun(stop_statement(view.dialect, s.id, false))),
                 ),
-                ui.button_if(
+                ui.icon_tool_if(
+                    "log-out",
                     t!("db.sessions_end").to_string(),
                     free.then(|| DbMsg::HealthRun(stop_statement(view.dialect, s.id, true))),
                 ),
             ])
-            .spacing(10.0),
+            .spacing(GAP),
         );
+        if !query.is_empty() {
+            list.push(text(query).style(TextStyle::Mono));
+        }
     }
 }
 

@@ -322,6 +322,11 @@ struct Shared {
     state: Arc<Mutex<State>>,
     host: Host,
     runtime: Arc<tokio::runtime::Runtime>,
+    /// Held from drawing the panels to sending them: answers handled at the
+    /// same time on two threads (the numbers and the sessions of the health)
+    /// sent their drawings in any order, and the older one, sent last, stayed
+    /// on show until the next change.
+    drawing: Arc<Mutex<()>>,
 }
 
 fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
@@ -377,6 +382,10 @@ impl Shared {
 
     /// Draws the tree, the console and every tab of the plugin that is open.
     fn render(&self) {
+        // What is drawn later is sent later. Not held for the windows opened
+        // or closed after: the editor answers those, on the thread that
+        // could be waiting here.
+        let drawing = self.drawing.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = lock(&self.state);
         let dark = state.dark;
         // The windows of the tool are popins (the diagram, a tab), open while
@@ -444,6 +453,7 @@ impl Shared {
         for (id, dirty) in dirty {
             self.host.tab_dirty(&id, dirty);
         }
+        drop(drawing);
         // The windows are popins over the editor, but the diagram, which is
         // read and compared with the tables, stays a tab.
         for (id, title, (icon, subtitle)) in opens {
@@ -638,6 +648,7 @@ impl Plugin for DbPlugin {
             })),
             host: host.clone(),
             runtime: Arc::new(runtime),
+            drawing: Arc::new(Mutex::new(())),
         };
         self.shared = Some(shared.clone());
         shared.render();

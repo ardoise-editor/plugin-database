@@ -390,7 +390,6 @@
   "db.sessions_state": "État",
   "db.sessions_seconds": "Depuis",
   "db.sessions_blocked": "Bloquée par",
-  "db.sessions_query": "Requête",
   "db.sessions_stop": "Arrêter la requête",
   "db.sessions_end": "Fermer la session",
   "db.health_roles": "Rôles",

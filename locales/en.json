@@ -390,7 +390,6 @@
   "db.sessions_state": "State",
   "db.sessions_seconds": "For",
   "db.sessions_blocked": "Blocked by",
-  "db.sessions_query": "Query",
   "db.sessions_stop": "Stop the query",
   "db.sessions_end": "End the session",
   "db.health_roles": "Roles",
