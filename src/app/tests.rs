@@ -2682,3 +2682,34 @@ fn the_drop_of_an_object_of_the_tree_is_written_in_the_console_of_its_source() {
     assert!(!app.db.console.running);
     assert!(console_shown(&app));
 }
+
+#[test]
+fn the_numbers_of_the_rows_go_on_from_the_pages_before() {
+    let (mut app, path) = db_app(true);
+    let first_row = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        let node = crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]);
+        let json = serde_json::to_value(&node).unwrap();
+        fn find(v: &serde_json::Value) -> Option<serde_json::Value> {
+            if v.get("type").and_then(|t| t.as_str()) == Some("grid") {
+                return Some(v.get("first_row").cloned().unwrap_or(0.into()));
+            }
+            match v {
+                serde_json::Value::Array(a) => a.iter().find_map(find),
+                serde_json::Value::Object(o) => o.values().find_map(find),
+                _ => None,
+            }
+        }
+        find(&json).expect("a grid")
+    };
+    assert_eq!(first_row(&app), 0);
+    // The second page of 500: its first row is the 501st.
+    app.db_tabs
+        .get_mut(&path)
+        .unwrap()
+        .page
+        .as_mut()
+        .unwrap()
+        .offset = 500;
+    assert_eq!(first_row(&app), 500);
+}

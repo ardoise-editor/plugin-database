@@ -170,6 +170,8 @@ fn the_grid(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         })
     });
     g.filters = tab.show_filters;
+    // On a page further on, the numbers go on from the pages before.
+    g.first_row = usize::try_from(page.offset).unwrap_or(usize::MAX);
     g.menu = menu(tab);
     // The lines between groups send nothing.
     for item in g.menu.iter().filter(|m| !m.separator) {

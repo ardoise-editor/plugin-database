@@ -13,7 +13,7 @@ Databases in [Ardoise Editor](https://github.com/ardoise-editor/ardoise): Postgr
 
 A DuckDB file is opened by one process at a time (a rule of DuckDB): while the plugin has it open, another program cannot write to it.
 
-Ardoise 2.20 or later draws the menus of the tree in groups, with their pictos and what deletes in red. Ardoise 2.23 or later draws the menu of a cell the same way (an older one shows its lines between groups as empty items), runs the console with Cmd/Ctrl+Enter from its editor, keeps the result of a connection test in sight above the buttons of the form, and keeps the windows with tabs (designer, health) at one size from one tab to the other.
+Ardoise 2.20 or later draws the menus of the tree in groups, with their pictos and what deletes in red. Ardoise 2.23 or later draws the menu of a cell the same way (an older one shows its lines between groups as empty items), runs the console with Cmd/Ctrl+Enter from its editor, keeps the result of a connection test in sight above the buttons of the form, keeps the windows with tabs (designer, health) at one size from one tab to the other, and numbers the rows of a table on from a page to the next (501, 502…).
 
 A PostgreSQL to try it on, and to run the tests that need one (`cargo test live_ -- --ignored`), is in `dev/postgres` (Docker).
 
