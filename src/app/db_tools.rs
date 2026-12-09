@@ -629,12 +629,22 @@ impl App {
                 Task::none()
             }
             DbMsg::CopyDest(id) => {
-                if let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) {
-                    c.dest = Some(id);
-                    c.error = None;
-                    c.copied = None;
+                let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) else {
+                    return Task::none();
+                };
+                c.dest = Some(id);
+                // Its own database, until another is picked.
+                c.database = String::new();
+                c.error = None;
+                c.copied = None;
+                // Its databases and schemas are picked from its tree: read
+                // first, if it is not.
+                if matches!(self.db.trees.get(&id), Some(database::Tree::Loaded(_))) {
+                    self.db_copy_fit();
+                    Task::none()
+                } else {
+                    self.db_load_tree(id)
                 }
-                Task::none()
             }
             DbMsg::CopyField(field, text) => {
                 if let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) {
@@ -645,6 +655,9 @@ impl App {
                     }
                     c.error = None;
                     c.copied = None;
+                }
+                if field == CopyField::Database {
+                    self.db_copy_fit();
                 }
                 Task::none()
             }
@@ -966,6 +979,26 @@ impl App {
         })
     }
 
+    /// The schema of a copy, one of the database it goes to (the one it
+    /// had, if that database has it), once the tree of the source is read.
+    pub(super) fn db_copy_fit(&mut self) {
+        let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) else {
+            return;
+        };
+        let Some(database::Tree::Loaded(databases)) = c.dest.and_then(|d| self.db.trees.get(&d))
+        else {
+            return;
+        };
+        let Some(database) = copy_database(databases, &c.database) else {
+            return;
+        };
+        if !database.schemas.iter().any(|s| s.name == c.schema) {
+            if let Some(first) = database.schemas.first() {
+                c.schema = first.name.clone();
+            }
+        }
+    }
+
     /// A statement of a table written in the console, on its source.
     fn db_table_sql(
         &mut self,
@@ -1060,4 +1093,17 @@ fn read_sample(path: &std::path::Path, format: Format) -> Result<Vec<u8>, String
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     Ok(bytes)
+}
+
+/// The database a copy goes to, in the tree of its source: the one named,
+/// or the source's own (none named).
+pub(crate) fn copy_database<'a>(
+    databases: &'a [database::protocol::Database],
+    name: &str,
+) -> Option<&'a database::protocol::Database> {
+    if name.is_empty() {
+        databases.iter().find(|d| d.current).or(databases.first())
+    } else {
+        databases.iter().find(|d| d.name == name)
+    }
 }

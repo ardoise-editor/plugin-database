@@ -157,6 +157,7 @@ fn queries(ui: &mut Ui, app: &App) -> Node {
             can_run.then_some(DbMsg::Run(true)),
         )
         .button_style(ButtonStyle::Outline)
+        .tooltip(t!("db.run_all_tip").to_string())
         .key("Ctrl+Shift+Enter"),
     );
     actions.push(ardoise_plugin::ui::divider());

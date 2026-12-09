@@ -5,6 +5,7 @@
 
 mod database;
 mod db_tools;
+pub(crate) use db_tools::copy_database;
 mod db_tree;
 mod table_admin;
 #[cfg(test)]

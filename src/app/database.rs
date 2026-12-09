@@ -396,9 +396,21 @@ impl App {
             self.db.use_console_connection(first);
         }
         if self.db.driver == Driver::Unknown {
-            return self.db_probe_driver();
+            return Task::batch([self.db_probe_driver(), self.db_console_catalog()]);
         }
-        Task::none()
+        self.db_console_catalog()
+    }
+
+    /// The tables and columns of the console's data source, read if they are
+    /// not (it was not opened in the tree): the completion knows them. Never
+    /// asks a password for that.
+    pub(super) fn db_console_catalog(&mut self) -> Task<Message> {
+        match self.db.console.connection {
+            Some(id) if !self.db.trees.contains_key(&id) && self.db.params(id).is_some() => {
+                self.db_load_tree(id)
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Why the console can't move to another connection or database now:
@@ -974,6 +986,8 @@ impl App {
                         },
                     );
                 }
+                // A copy going there: its database and schema, now known.
+                self.db_copy_fit();
                 // The columns of the tables come for the completion of queries.
                 let columns = match (read_columns, self.db.params(id)) {
                     (true, Some(params)) => Task::perform(
@@ -1618,7 +1632,7 @@ impl App {
                     self.db.console.in_transaction = false;
                 }
                 self.db.use_console_connection(Some(id));
-                Task::none()
+                self.db_console_catalog()
             }
             DbMsg::ConsoleDatabase(name) => {
                 if self.db.console.database != name {

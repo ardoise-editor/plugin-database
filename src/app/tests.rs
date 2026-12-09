@@ -2872,3 +2872,82 @@ fn a_plan_is_asked_in_json_and_shown_as_a_tree_in_its_tab() {
     assert!(app.close_window(crate::app::Window::Plan));
     assert!(app.plan.is_none());
 }
+
+#[test]
+fn the_database_and_schema_of_a_copy_are_picked_from_the_tree_of_its_source() {
+    use crate::database::protocol::{Database, Schema};
+    use crate::database::{CopyField, Done, Tree};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    let _ = app.update(Message::Db(DbMsg::CopyOpen(
+        id,
+        "shop".into(),
+        "main".into(),
+        "items".into(),
+    )));
+    let schema = |name: &str| Schema {
+        name: name.into(),
+        ..serde_json::from_value(serde_json::json!({"name": "", "tables": []})).unwrap()
+    };
+    let databases = vec![
+        Database {
+            name: "shop".into(),
+            current: true,
+            schemas: vec![schema("public"), schema("sales")],
+        },
+        Database {
+            name: "stock".into(),
+            current: false,
+            schemas: vec![schema("inventory")],
+        },
+    ];
+    // The source picked: its tree is read, then its schema is one of its
+    // own (`main` is not).
+    app.db.trees.remove(&id);
+    let _ = app.update(Message::Db(DbMsg::CopyDest(id)));
+    assert_eq!(app.db.copy_table.as_ref().unwrap().schema, "main");
+    let _ = app.update(Message::Db(DbMsg::TreeLoaded(id, Done::ok(databases))));
+    let copy = app.db.copy_table.as_ref().unwrap();
+    assert_eq!(
+        (copy.database.as_str(), copy.schema.as_str()),
+        ("", "public")
+    );
+    // Another database: a schema of it.
+    let _ = app.update(Message::Db(DbMsg::CopyField(
+        CopyField::Database,
+        "stock".into(),
+    )));
+    assert_eq!(app.db.copy_table.as_ref().unwrap().schema, "inventory");
+    // The window shows lists, not fields.
+    let mut ui = crate::ui::Ui::new(true);
+    let node = crate::ui::admin::copy(&mut ui, &app.db, app.db.copy_table.as_ref().unwrap());
+    let shown = serde_json::to_string(&node).unwrap();
+    assert!(shown.contains("copy_database") && shown.contains("\"inventory\""));
+    // One database only: no list of databases.
+    if let Some(Tree::Loaded(databases)) = app.db.trees.get_mut(&id) {
+        databases.truncate(1);
+    }
+    let _ = app.update(Message::Db(DbMsg::CopyField(
+        CopyField::Database,
+        String::new(),
+    )));
+    let node = crate::ui::admin::copy(&mut ui, &app.db, app.db.copy_table.as_ref().unwrap());
+    let shown = serde_json::to_string(&node).unwrap();
+    assert!(!shown.contains("copy_database") && shown.contains("copy_schema"));
+    assert!(!shown.contains("copy_Schema"));
+    assert!(matches!(app.db.trees.get(&id), Some(Tree::Loaded(_))));
+}
+
+#[test]
+fn the_console_reads_the_tables_of_its_source_for_the_completion() {
+    use crate::database::Tree;
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    // Never opened in the tree: its tables are read once the console uses it.
+    app.db.trees.remove(&id);
+    let _ = app.update(Message::Db(DbMsg::ConsoleConnection(id)));
+    assert!(matches!(app.db.trees.get(&id), Some(Tree::Loading)));
+    // Read already: not again.
+    app.db.trees.insert(id, Tree::Loaded(Vec::new()));
+    assert!(matches!(app.db_console_catalog(), crate::task::Task::None));
+}

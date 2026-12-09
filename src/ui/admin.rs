@@ -1109,32 +1109,77 @@ pub fn copy(ui: &mut Ui, state: &State, copy: &CopyTable) -> Node {
         )
     };
     let ready = copy.dest.is_some() && !copy.name.trim().is_empty() && !copy.running;
-    let mut body = vec![
-        labelled(
-            t!("db.copy_to").to_string(),
-            ui.select("copy_dest", options, chosen, move |label| {
-                DbMsg::CopyDest(
-                    names
-                        .iter()
-                        .find(|(_, l)| *l == label)
-                        .map_or(0, |(i, _)| *i),
-                )
-            }),
-        ),
-        field(
-            ui,
-            t!("db.copy_database").to_string(),
-            &copy.database,
-            t!("db.copy_database_hint").to_string(),
-            CopyField::Database,
-        ),
-        field(
-            ui,
-            t!("db.copy_schema").to_string(),
-            &copy.schema,
-            String::new(),
-            CopyField::Schema,
-        ),
+    let mut body = vec![labelled(
+        t!("db.copy_to").to_string(),
+        ui.select("copy_dest", options, chosen, move |label| {
+            DbMsg::CopyDest(
+                names
+                    .iter()
+                    .find(|(_, l)| *l == label)
+                    .map_or(0, |(i, _)| *i),
+            )
+        }),
+    )];
+    // The tree of the source read: its databases and schemas to pick from.
+    let tree = match copy.dest.and_then(|d| state.trees.get(&d)) {
+        Some(crate::database::Tree::Loaded(databases)) => Some(databases),
+        _ => None,
+    };
+    match tree {
+        Some(databases) => {
+            let own = crate::app::copy_database(databases, "").map(|d| d.name.clone());
+            let shown = crate::app::copy_database(databases, &copy.database);
+            let names: Vec<String> = databases.iter().map(|d| d.name.clone()).collect();
+            // A source with one database (a file, a MySQL whose databases
+            // are the schemas): nothing to pick.
+            if names.len() > 1 {
+                body.push(labelled(
+                    t!("db.copy_database").to_string(),
+                    ui.select(
+                        "copy_database",
+                        names,
+                        shown.map(|d| d.name.clone()),
+                        move |name| {
+                            // Its own database is said as none: the connection's.
+                            let name = if Some(&name) == own.as_ref() {
+                                String::new()
+                            } else {
+                                name
+                            };
+                            DbMsg::CopyField(CopyField::Database, name)
+                        },
+                    ),
+                ));
+            }
+            let schemas: Vec<String> = shown
+                .map(|d| d.schemas.iter().map(|s| s.name.clone()).collect())
+                .unwrap_or_default();
+            let chosen = schemas.contains(&copy.schema).then(|| copy.schema.clone());
+            body.push(labelled(
+                t!("db.copy_schema").to_string(),
+                ui.select("copy_schema", schemas, chosen, |name| {
+                    DbMsg::CopyField(CopyField::Schema, name)
+                }),
+            ));
+        }
+        None => {
+            body.push(field(
+                ui,
+                t!("db.copy_database").to_string(),
+                &copy.database,
+                t!("db.copy_database_hint").to_string(),
+                CopyField::Database,
+            ));
+            body.push(field(
+                ui,
+                t!("db.copy_schema").to_string(),
+                &copy.schema,
+                String::new(),
+                CopyField::Schema,
+            ));
+        }
+    }
+    body.extend([
         field(
             ui,
             t!("db.copy_name").to_string(),
@@ -1149,7 +1194,7 @@ pub fn copy(ui: &mut Ui, state: &State, copy: &CopyTable) -> Node {
             DbMsg::CopyData,
         ),
         muted(t!("db.copy_hint").to_string()),
-    ];
+    ]);
     if let Some(error) = &copy.error {
         body.push(text(error.clone()).style(TextStyle::Error));
     }
@@ -1531,7 +1576,13 @@ pub fn small(ui: &mut Ui, state: &State) -> Node {
         if let Some(svg) = &view.image {
             out.push(image(svg.clone()).height(240.0));
         }
-        out.push(scroll(text(view.text.clone()).style(TextStyle::Mono)).height(320.0));
+        // Only read, but selected and copied as one wants (its menu too).
+        let language = if view.sql { "sql" } else { "" };
+        out.push(
+            ardoise_plugin::ui::editor("text_view", view.text.clone(), language)
+                .read_only()
+                .height(320.0),
+        );
         out.push(muted(
             t!("db.text_size", n = view.text.chars().count()).to_string(),
         ));
