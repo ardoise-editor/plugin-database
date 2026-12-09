@@ -295,6 +295,8 @@ impl Ui {
                 id.to_string()
             }
             Some((id, TreeAction::Click)) => id.to_string(),
+            // No row of the plugin's trees has a box.
+            Some((_, TreeAction::Check)) => return None,
             None => event.text()?.to_string(),
         };
         match self.acts.get(&id)? {
