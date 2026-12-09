@@ -436,5 +436,16 @@
   "db.env_import": "Fill from a .env file…",
   "db.env_none": "No data source in this file (DATABASE_URL, or DB_HOST and the like).",
   "db.seed": "Make test data…",
-  "db.settings_not_saved": "The settings could not be saved"
+  "db.settings_not_saved": "The settings could not be saved",
+  "db.tree_hint": "Right click: every action",
+  "db.tree_unique": "unique",
+  "db.tree_index": "index",
+  "db.tree_unique_index": "unique index",
+  "db.tree_foreign": "foreign key",
+  "db.tree_check": "check",
+  "db.show_definition": "Show the definition",
+  "db.health_short": "Health",
+  "db.diagram_short": "ER diagram",
+  "db.restore_short": "Restore…",
+  "db.edit_source": "Edit the data source…"
 }

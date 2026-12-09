@@ -3,7 +3,8 @@
 //! types; under the tree, what can be done to the node picked.
 
 use ardoise_plugin::ui::{
-    column, fill, row, scroll, separator, text, tree, ButtonStyle, Node, TextStyle, TreeItem,
+    column, fill, row, scroll, separator, text, tree, ButtonStyle, MenuItem, Node, TextStyle,
+    TreeItem,
 };
 
 use super::Ui;
@@ -80,6 +81,9 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                 let several = databases.len() > 1;
                 for database in databases {
                     let database_key = format!("{id}/{}", database.name);
+                    // Menus only on the rows that can be seen: a closed
+                    // branch would carry them for nothing.
+                    let schemas_seen = open && (!several || is_open(&database_key));
                     let mut schemas: Vec<TreeItem> = Vec::new();
                     for schema in &database.schemas {
                         let tables: Vec<_> =
@@ -98,6 +102,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             continue;
                         }
                         let schema_key = format!("{database_key}/{}", schema.name);
+                        let tables_seen = schemas_seen && is_open(&schema_key);
                         let mut items: Vec<TreeItem> = Vec::new();
                         for table in tables {
                             let table_key = (
@@ -110,34 +115,40 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             let shown: Vec<TreeItem> = match state.structures.get(&table_key) {
                                 Some(structure) => structure_lines(structure)
                                     .into_iter()
-                                    .map(|(g, label)| {
-                                        ui.tree_item(
-                                            label,
-                                            DbMsg::Picked(Picked::Table(
-                                                id,
-                                                database.name.clone(),
-                                                schema.name.clone(),
-                                                table.name.clone(),
-                                                table.kind,
-                                            )),
-                                        )
-                                        .icon(g)
+                                    .map(|(g, label, detail)| {
+                                        let line = ui
+                                            .tree_item(
+                                                label,
+                                                DbMsg::Picked(Picked::Table(
+                                                    id,
+                                                    database.name.clone(),
+                                                    schema.name.clone(),
+                                                    table.name.clone(),
+                                                    table.kind,
+                                                )),
+                                            )
+                                            .icon(g);
+                                        match detail {
+                                            Some(d) => line.detail(d),
+                                            None => line,
+                                        }
                                     })
                                     .collect(),
                                 None => Vec::new(),
                             };
-                            let line = ui
-                                .tree_item(
-                                    table.name.clone(),
-                                    DbMsg::Picked(Picked::Table(
-                                        id,
-                                        database.name.clone(),
-                                        schema.name.clone(),
-                                        table.name.clone(),
-                                        table.kind,
-                                    )),
-                                )
+                            let picked = Picked::Table(
+                                id,
+                                database.name.clone(),
+                                schema.name.clone(),
+                                table.name.clone(),
+                                table.kind,
+                            );
+                            let mut line = ui
+                                .tree_item(table.name.clone(), DbMsg::Picked(picked.clone()))
                                 .icon(glyph(table.kind));
+                            if tables_seen {
+                                line = line.menu(menu(ui, &picked));
+                            }
                             let toggle = DbMsg::ToggleTable(
                                 id,
                                 database.name.clone(),
@@ -154,17 +165,19 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             items.push(line);
                         }
                         // Functions, sequences and types, each in a folder.
-                        let folder =
-                            |ui: &mut Ui, name: &str, label: String, rows: Vec<TreeItem>| {
-                                let key = format!("{schema_key}/{name}");
-                                ui.tree_item(
-                                    format!("{label} ({})", rows.len()),
-                                    DbMsg::Toggle(key.clone()),
-                                )
+                        let folder = |ui: &mut Ui,
+                                      name: &str,
+                                      icon: &str,
+                                      label: String,
+                                      rows: Vec<TreeItem>| {
+                            let key = format!("{schema_key}/{name}");
+                            ui.tree_item(label, DbMsg::Toggle(key.clone()))
+                                .icon(icon)
+                                .detail(rows.len().to_string())
                                 .expandable()
                                 .expanded(is_open(&key))
                                 .children(rows)
-                            };
+                        };
                         if !routines.is_empty() {
                             let rows = routines
                                 .iter()
@@ -185,6 +198,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             items.push(folder(
                                 ui,
                                 "routines",
+                                "ƒ",
                                 t!("db.tree_routines").to_string(),
                                 rows,
                             ));
@@ -200,6 +214,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             items.push(folder(
                                 ui,
                                 "sequences",
+                                "#",
                                 t!("db.tree_sequences").to_string(),
                                 rows,
                             ));
@@ -212,18 +227,25 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                                         .icon("τ")
                                 })
                                 .collect();
-                            items.push(folder(ui, "types", t!("db.tree_types").to_string(), rows));
+                            items.push(folder(
+                                ui,
+                                "types",
+                                "τ",
+                                t!("db.tree_types").to_string(),
+                                rows,
+                            ));
                         }
-                        let line = ui
-                            .tree_item(
-                                schema.name.clone(),
-                                DbMsg::Picked(Picked::Schema(
-                                    id,
-                                    database.name.clone(),
-                                    schema.name.clone(),
-                                )),
-                            )
+                        let picked = Picked::Schema(id, database.name.clone(), schema.name.clone());
+                        let mut line = ui
+                            .tree_item(schema.name.clone(), DbMsg::Picked(picked.clone()))
                             .icon("◇");
+                        // How many tables, when they are all there.
+                        if !filtering {
+                            line = line.detail(schema.tables.len().to_string());
+                        }
+                        if schemas_seen {
+                            line = line.menu(menu(ui, &picked));
+                        }
                         ui.on_toggle(&line, DbMsg::Toggle(schema_key.clone()));
                         schemas.push(
                             line.expandable()
@@ -232,12 +254,13 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                         );
                     }
                     if several {
-                        let line = ui
-                            .tree_item(
-                                database.name.clone(),
-                                DbMsg::Picked(Picked::Database(id, database.name.clone())),
-                            )
+                        let picked = Picked::Database(id, database.name.clone());
+                        let mut line = ui
+                            .tree_item(database.name.clone(), DbMsg::Picked(picked.clone()))
                             .icon("⛁");
+                        if open {
+                            line = line.menu(menu(ui, &picked));
+                        }
                         ui.on_toggle(&line, DbMsg::Toggle(database_key.clone()));
                         children.push(
                             line.expandable()
@@ -252,7 +275,8 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
         }
         let line = ui
             .tree_item(connection.label(), DbMsg::Picked(Picked::Connection(id)))
-            .icon("⛃");
+            .icon("⛃")
+            .menu(menu(ui, &Picked::Connection(id)));
         ui.on_toggle(&line, DbMsg::Toggle(key.clone()));
         let item = line.expandable().expanded(open).children(children);
         // A data source of a group goes into the folder of that name.
@@ -296,158 +320,310 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
     ];
     if let Some(picked) = &picked {
         body.push(separator());
-        body.push(actions(ui, app, picked));
+        body.push(bar(ui, app, picked));
     }
     column(body).spacing(6.0).padding(8.0)
 }
 
-/// What can be done to the node picked (the right-click menus of the tree).
-fn actions(ui: &mut Ui, app: &App, picked: &Picked) -> Node {
-    let mut out = Vec::new();
+/// One thing that can be done to a node of the tree: in its right-click
+/// menu, and in the bar under the tree when `bar`.
+struct Action {
+    label: String,
+    icon: Option<&'static str>,
+    danger: bool,
+    bar: bool,
+    msg: DbMsg,
+}
+
+fn action(label: impl ToString, icon: Option<&'static str>, msg: DbMsg) -> Action {
+    Action {
+        label: label.to_string(),
+        icon,
+        danger: false,
+        bar: false,
+        msg,
+    }
+}
+
+impl Action {
+    /// Also a picto of the bar.
+    fn bar(mut self) -> Self {
+        self.bar = true;
+        self
+    }
+
+    /// What cannot be undone: in red, in the last group.
+    fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+}
+
+/// What can be done to a node, in groups: the menu draws a line between two
+/// groups, and the bar shows those marked for it. Both come from here, so
+/// they never say different things.
+fn groups(picked: &Picked) -> Vec<Vec<Action>> {
     match picked.clone() {
-        Picked::Connection(id) => {
-            out.push(ui.icon_tool(
-                "refresh-cw",
-                t!("db.refresh").to_string(),
-                DbMsg::Reload(id),
-            ));
-            out.push(ui.icon_tool(
-                "pencil",
-                t!("db.edit").to_string(),
-                DbMsg::OpenDialog(Some(id)),
-            ));
-            out.push(ui.icon_tool("copy", t!("db.duplicate").to_string(), DbMsg::Duplicate(id)));
-            out.push(ui.icon_tool(
-                "terminal",
-                t!("db.console").to_string(),
-                DbMsg::ConsoleConnection(id),
-            ));
-        }
-        Picked::Database(id, database) => {
-            out.push(ui.tool(
-                t!("db.new_schema").to_string(),
+        Picked::Connection(id) => vec![
+            vec![
+                action(t!("db.refresh"), Some("refresh-cw"), DbMsg::Reload(id)).bar(),
+                action(
+                    t!("db.console"),
+                    Some("terminal"),
+                    DbMsg::ConsoleConnection(id),
+                )
+                .bar(),
+            ],
+            vec![
+                action(
+                    t!("db.edit_source"),
+                    Some("pencil"),
+                    DbMsg::OpenDialog(Some(id)),
+                )
+                .bar(),
+                action(t!("db.duplicate"), Some("copy"), DbMsg::Duplicate(id)).bar(),
+            ],
+        ],
+        Picked::Database(id, database) => vec![
+            vec![action(
+                t!("db.new_schema"),
+                Some("plus"),
                 DbMsg::NewSchema(id, database.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.search_all").to_string(),
-                DbMsg::SearchAllOpen(id, database.clone(), String::new()),
-            ));
-            out.push(ui.tool(
-                t!("db.health").to_string(),
-                DbMsg::OpenHealth(id, database.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.backup").to_string(),
-                DbMsg::BackupOpen(id, database.clone(), String::new(), String::new(), false),
-            ));
-            out.push(ui.tool(
-                t!("db.restore").to_string(),
-                DbMsg::BackupOpen(id, database, String::new(), String::new(), true),
-            ));
-        }
-        Picked::Schema(id, database, schema) => {
-            out.push(ui.tool(
-                t!("db.new_table").to_string(),
-                DbMsg::NewTable(id, database.clone(), schema.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.diagram").to_string(),
-                DbMsg::ShowDiagram(id, database.clone(), schema.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.new_schema").to_string(),
-                DbMsg::NewSchema(id, database.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.compare").to_string(),
-                DbMsg::CompareOpen(id, database.clone(), schema.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.search_all").to_string(),
-                DbMsg::SearchAllOpen(id, database.clone(), schema.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.health").to_string(),
-                DbMsg::OpenHealth(id, database.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.backup").to_string(),
-                DbMsg::BackupOpen(id, database.clone(), schema.clone(), String::new(), false),
-            ));
-            out.push(ui.tool(
-                t!("db.restore").to_string(),
-                DbMsg::BackupOpen(id, database, schema, String::new(), true),
-            ));
-        }
-        Picked::Table(id, database, schema, table, kind) => {
-            let (a, b, c, d) = (id, database.clone(), schema.clone(), table.clone());
-            out.push(ui.primary(
-                t!("db.table_open").to_string(),
+            )
+            .bar()],
+            vec![
+                action(
+                    t!("db.search_all"),
+                    Some("search"),
+                    DbMsg::SearchAllOpen(id, database.clone(), String::new()),
+                ),
+                action(
+                    t!("db.health_short"),
+                    Some("heart-pulse"),
+                    DbMsg::OpenHealth(id, database.clone()),
+                )
+                .bar(),
+            ],
+            vec![
+                action(
+                    t!("db.backup"),
+                    Some("archive"),
+                    DbMsg::BackupOpen(id, database.clone(), String::new(), String::new(), false),
+                )
+                .bar(),
+                action(
+                    t!("db.restore_short"),
+                    Some("archive-restore"),
+                    DbMsg::BackupOpen(id, database, String::new(), String::new(), true),
+                )
+                .bar(),
+            ],
+        ],
+        Picked::Schema(id, database, schema) => vec![
+            vec![
+                action(
+                    t!("db.new_table"),
+                    Some("plus"),
+                    DbMsg::NewTable(id, database.clone(), schema.clone()),
+                )
+                .bar(),
+                action(
+                    t!("db.new_schema"),
+                    Some("folder-plus"),
+                    DbMsg::NewSchema(id, database.clone()),
+                ),
+            ],
+            vec![
+                action(
+                    t!("db.diagram_short"),
+                    Some("git-fork"),
+                    DbMsg::ShowDiagram(id, database.clone(), schema.clone()),
+                )
+                .bar(),
+                action(
+                    t!("db.compare"),
+                    Some("git-compare"),
+                    DbMsg::CompareOpen(id, database.clone(), schema.clone()),
+                ),
+                action(
+                    t!("db.search_all"),
+                    Some("search"),
+                    DbMsg::SearchAllOpen(id, database.clone(), schema.clone()),
+                ),
+                action(
+                    t!("db.health_short"),
+                    Some("heart-pulse"),
+                    DbMsg::OpenHealth(id, database.clone()),
+                )
+                .bar(),
+            ],
+            vec![
+                action(
+                    t!("db.backup"),
+                    Some("archive"),
+                    DbMsg::BackupOpen(id, database.clone(), schema.clone(), String::new(), false),
+                )
+                .bar(),
+                action(
+                    t!("db.restore_short"),
+                    Some("archive-restore"),
+                    DbMsg::BackupOpen(id, database, schema, String::new(), true),
+                )
+                .bar(),
+            ],
+        ],
+        Picked::Table(a, b, c, d, kind) => {
+            let open = action(
+                t!("db.table_open"),
+                Some("table-2"),
                 DbMsg::OpenTable(a, b.clone(), c.clone(), d.clone()),
-            ));
-            out.push(ui.tool(
-                t!("db.table_structure").to_string(),
-                DbMsg::ToggleTable(a, b.clone(), c.clone(), d.clone()),
-            ));
-            if kind == Kind::Table {
-                out.push(ui.tool(
-                    t!("db.table_modify").to_string(),
-                    DbMsg::OpenDesigner(a, b.clone(), c.clone(), d.clone()),
-                ));
-                out.push(ui.tool(
-                    t!("db.table_ddl").to_string(),
-                    DbMsg::ShowDdl(a, b.clone(), c.clone(), d.clone()),
-                ));
-                out.push(ui.tool(
-                    t!("db.import").to_string(),
-                    DbMsg::ImportOpen(a, b.clone(), c.clone(), d.clone()),
-                ));
-                out.push(ui.tool(
-                    t!("db.seed").to_string(),
-                    DbMsg::SeedOpen(a, b.clone(), c.clone(), d.clone()),
-                ));
-                out.push(ui.tool(
-                    t!("db.copy_table").to_string(),
-                    DbMsg::CopyOpen(a, b.clone(), c.clone(), d.clone()),
-                ));
-                out.push(ui.tool(
-                    t!("db.backup").to_string(),
-                    DbMsg::BackupOpen(a, b.clone(), c.clone(), d.clone(), false),
-                ));
-                out.push(ui.tool(
-                    t!("db.table_empty").to_string(),
-                    DbMsg::AskEmpty(a, b.clone(), c.clone(), d.clone()),
-                ));
-            } else {
-                out.push(ui.tool(
-                    t!("db.table_ddl").to_string(),
-                    DbMsg::ShowDefinition(a, b.clone(), c.clone(), d.clone(), kind),
-                ));
-            }
-            let drop = match kind {
+            );
+            let drop_label = match kind {
                 Kind::Table => t!("db.table_drop"),
                 Kind::View => t!("db.view_drop"),
                 Kind::Matview => t!("db.matview_drop"),
                 Kind::Foreign => t!("db.foreign_drop"),
             };
-            out.push(
-                ui.button(drop.to_string(), DbMsg::AskDrop(a, b, c, d, kind))
-                    .button_style(ardoise_plugin::ui::ButtonStyle::Danger),
-            );
+            let drop = action(
+                drop_label,
+                Some("trash-2"),
+                DbMsg::AskDrop(a, b.clone(), c.clone(), d.clone(), kind),
+            )
+            .danger();
+            if kind != Kind::Table {
+                return vec![
+                    vec![
+                        open,
+                        action(
+                            t!("db.show_definition"),
+                            Some("code-xml"),
+                            DbMsg::ShowDefinition(a, b, c, d, kind),
+                        )
+                        .bar(),
+                    ],
+                    vec![drop],
+                ];
+            }
+            vec![
+                vec![
+                    open,
+                    action(
+                        t!("db.table_modify"),
+                        Some("pencil"),
+                        DbMsg::OpenDesigner(a, b.clone(), c.clone(), d.clone()),
+                    )
+                    .bar(),
+                    action(
+                        t!("db.table_ddl"),
+                        Some("code-xml"),
+                        DbMsg::ShowDdl(a, b.clone(), c.clone(), d.clone()),
+                    )
+                    .bar(),
+                ],
+                vec![
+                    action(
+                        t!("db.import"),
+                        Some("upload"),
+                        DbMsg::ImportOpen(a, b.clone(), c.clone(), d.clone()),
+                    )
+                    .bar(),
+                    action(
+                        t!("db.seed"),
+                        Some("sparkles"),
+                        DbMsg::SeedOpen(a, b.clone(), c.clone(), d.clone()),
+                    ),
+                ],
+                vec![
+                    action(
+                        t!("db.copy_table"),
+                        Some("copy"),
+                        DbMsg::CopyOpen(a, b.clone(), c.clone(), d.clone()),
+                    )
+                    .bar(),
+                    action(
+                        t!("db.backup"),
+                        Some("archive"),
+                        DbMsg::BackupOpen(a, b.clone(), c.clone(), d.clone(), false),
+                    )
+                    .bar(),
+                ],
+                vec![
+                    action(
+                        t!("db.table_empty"),
+                        None,
+                        DbMsg::AskEmpty(a, b.clone(), c.clone(), d.clone()),
+                    )
+                    .danger(),
+                    drop,
+                ],
+            ]
         }
     }
-    let _ = app;
-    // Several lines of buttons: the panel is narrow.
-    let mut lines = Vec::new();
-    let mut it = out.into_iter().peekable();
-    while it.peek().is_some() {
-        lines.push(row(it.by_ref().take(2)).spacing(4.0));
-    }
-    column(lines).spacing(4.0)
 }
 
-/// What a table is made of, as lines of the tree.
-fn structure_lines(s: &crate::database::protocol::Structure) -> Vec<(&'static str, String)> {
+/// Groups as the items of a menu: a line between two groups that have
+/// something, never at the top nor at the bottom.
+pub(super) fn menu_of<T>(
+    groups: Vec<Vec<T>>,
+    mut item: impl FnMut(T) -> MenuItem,
+) -> Vec<MenuItem> {
+    let mut out: Vec<MenuItem> = Vec::new();
+    for group in groups.into_iter().filter(|g| !g.is_empty()) {
+        if !out.is_empty() {
+            out.push(MenuItem::separator());
+        }
+        out.extend(group.into_iter().map(&mut item));
+    }
+    out
+}
+
+/// The right-click menu of a node.
+fn menu(ui: &mut Ui, picked: &Picked) -> Vec<MenuItem> {
+    menu_of(groups(picked), |a| {
+        let mut item = MenuItem::new(a.label, ui.act(a.msg));
+        if let Some(icon) = a.icon {
+            item = item.icon(icon);
+        }
+        if a.danger {
+            item = item.danger();
+        }
+        item
+    })
+}
+
+/// Under the tree, for the node picked: its name, the pictos of what is
+/// done most, and where the rest is.
+fn bar(ui: &mut Ui, app: &App, picked: &Picked) -> Node {
+    let label = |id: u64| {
+        app.db
+            .connections
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.label())
+            .unwrap_or_default()
+    };
+    let name = match picked {
+        Picked::Connection(id) => label(*id),
+        Picked::Database(id, database) => format!("{} · {database}", label(*id)),
+        Picked::Schema(_, _, schema) => schema.clone(),
+        Picked::Table(_, _, schema, table, _) => format!("{schema}.{table}"),
+    };
+    let mut tools: Vec<Node> = groups(picked)
+        .into_iter()
+        .flatten()
+        .filter(|a| a.bar)
+        .map(|a| ui.icon_tool(a.icon.unwrap_or("ellipsis"), a.label, a.msg))
+        .collect();
+    tools.push(fill());
+    tools.push(text(t!("db.tree_hint").to_string()).style(TextStyle::Muted));
+    column([text(name).style(TextStyle::Mono), row(tools).spacing(2.0)]).spacing(4.0)
+}
+
+/// What a table is made of, as lines of the tree: a glyph, the name, and
+/// grey after it what it is (`text · NOT NULL`, `unique`).
+fn structure_lines(
+    s: &crate::database::protocol::Structure,
+) -> Vec<(&'static str, String, Option<String>)> {
     use crate::database::designer::{list, parse_constraint};
     use crate::database::protocol::ConstraintKind;
     let columns_of = |kind: ConstraintKind| -> Vec<String> {
@@ -464,38 +640,288 @@ fn structure_lines(s: &crate::database::protocol::Structure) -> Vec<(&'static st
     );
     let mut out = Vec::new();
     for c in &s.columns {
-        let glyph = if keys.contains(&c.name) {
+        let key = keys.contains(&c.name);
+        let glyph = if key {
             "⚷"
         } else if foreign.contains(&c.name) {
             "→"
         } else {
             "·"
         };
-        out.push((
-            glyph,
-            format!(
-                "{}  {}{}",
-                c.name,
-                c.kind,
-                if c.nullable { "" } else { "  NOT NULL" }
-            ),
-        ));
+        // A key is never NULL: said only of the other columns.
+        let detail = if c.nullable || key {
+            c.kind.clone()
+        } else {
+            format!("{} · NOT NULL", c.kind)
+        };
+        out.push((glyph, c.name.clone(), Some(detail)));
     }
     for i in &s.indexes {
-        out.push((if i.unique { "◆" } else { "◇" }, i.name.clone()));
+        let (glyph, what) = if i.unique {
+            ("◆", t!("db.tree_unique_index"))
+        } else {
+            ("◇", t!("db.tree_index"))
+        };
+        out.push((glyph, i.name.clone(), Some(what.to_string())));
     }
     for c in s
         .constraints
         .iter()
         .filter(|c| c.kind != ConstraintKind::Primary)
     {
-        let glyph = match c.kind {
-            ConstraintKind::Unique => "◆",
-            ConstraintKind::Foreign => "→",
-            ConstraintKind::Check => "✓",
-            _ => "·",
+        let (glyph, what) = match c.kind {
+            ConstraintKind::Unique => ("◆", Some(t!("db.tree_unique"))),
+            ConstraintKind::Foreign => ("→", Some(t!("db.tree_foreign"))),
+            ConstraintKind::Check => ("✓", Some(t!("db.tree_check"))),
+            _ => ("·", None),
         };
-        out.push((glyph, c.name.clone()));
+        out.push((glyph, c.name.clone(), what.map(|w| w.to_string())));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::protocol::{
+        ColumnDef, ConstraintDef, ConstraintKind, Database, IndexDef, Schema, Structure, Table,
+    };
+    use crate::database::{Dialog, Field};
+    use ardoise_plugin::protocol::UiEvent;
+
+    /// A data source `shop` open on its schema `public`: a table `items`,
+    /// open on its structure, and a view.
+    fn app() -> (App, u64) {
+        let mut app = App::new();
+        app.db.connections.clear();
+        let mut form = Dialog::new();
+        form.set(Field::Name, "Test".into());
+        let id = app.db.apply(&form).unwrap();
+        let table = |name: &str, kind| Table {
+            name: name.into(),
+            kind,
+        };
+        app.db.trees.insert(
+            id,
+            Tree::Loaded(vec![Database {
+                name: "shop".into(),
+                current: true,
+                schemas: vec![Schema {
+                    name: "public".into(),
+                    tables: vec![table("items", Kind::Table), table("totals", Kind::View)],
+                    sequences: vec!["invoice_number".into()],
+                    ..Schema::default()
+                }],
+            }]),
+        );
+        for key in [
+            id.to_string(),
+            format!("{id}/shop/public"),
+            format!("{id}/shop/public/items"),
+        ] {
+            app.db.open.insert(key);
+        }
+        let column = |name: &str, kind: &str, nullable: bool| ColumnDef {
+            name: name.into(),
+            kind: kind.into(),
+            nullable,
+            default: None,
+            identity: String::new(),
+            generated: false,
+            comment: String::new(),
+        };
+        app.db.structures.insert(
+            (id, "shop".into(), "public".into(), "items".into()),
+            Structure {
+                columns: vec![
+                    column("id", "integer", false),
+                    column("label", "text", false),
+                    column("note", "text", true),
+                ],
+                constraints: vec![
+                    ConstraintDef {
+                        name: "items_pkey".into(),
+                        kind: ConstraintKind::Primary,
+                        definition: "PRIMARY KEY (id)".into(),
+                    },
+                    ConstraintDef {
+                        name: "items_label_key".into(),
+                        kind: ConstraintKind::Unique,
+                        definition: "UNIQUE (label)".into(),
+                    },
+                ],
+                indexes: vec![IndexDef {
+                    name: "items_note".into(),
+                    definition: "CREATE INDEX items_note ON items (note)".into(),
+                    unique: false,
+                }],
+                ..Structure::default()
+            },
+        );
+        (app, id)
+    }
+
+    /// The rows of the tree, depth first.
+    fn rows(node: &Node) -> Vec<TreeItem> {
+        fn walk(items: &[TreeItem], out: &mut Vec<TreeItem>) {
+            for item in items {
+                out.push(item.clone());
+                walk(&item.children, out);
+            }
+        }
+        fn find(node: &Node, out: &mut Vec<TreeItem>) {
+            match node {
+                Node::Tree { items, .. } => walk(items, out),
+                Node::Column { children, .. } | Node::Row { children, .. } => {
+                    children.iter().for_each(|c| find(c, out))
+                }
+                Node::Scroll { child, .. } => find(child, out),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        find(node, &mut out);
+        out
+    }
+
+    fn row_of<'a>(rows: &'a [TreeItem], label: &str) -> &'a TreeItem {
+        rows.iter().find(|r| r.label == label).unwrap()
+    }
+
+    /// The message an item of a menu sends, as the editor sends it.
+    fn picked(ui: &Ui, row: &TreeItem, item: &MenuItem) -> DbMsg {
+        let event = UiEvent {
+            panel: "database".into(),
+            action: item.action.clone(),
+            value: Some(serde_json::json!({ "item": row.id })),
+        };
+        ui.message(&event).unwrap()
+    }
+
+    #[test]
+    fn the_structure_says_the_type_beside_the_name_and_not_null_once() {
+        let (app, _) = app();
+        let mut ui = Ui::new(true);
+        let rows = rows(&view(&mut ui, &app));
+        let detail = |label: &str| row_of(&rows, label).detail.clone();
+        // The key is never NULL: not said again.
+        assert_eq!(detail("id").as_deref(), Some("integer"));
+        assert_eq!(detail("label").as_deref(), Some("text · NOT NULL"));
+        assert_eq!(detail("note").as_deref(), Some("text"));
+        assert_eq!(
+            detail("items_label_key"),
+            Some(t!("db.tree_unique").to_string())
+        );
+        assert_eq!(detail("items_note"), Some(t!("db.tree_index").to_string()));
+        // The folders: a glyph, and their count apart.
+        let folder = row_of(&rows, &t!("db.tree_sequences"));
+        assert_eq!(folder.icon.as_deref(), Some("#"));
+        assert_eq!(folder.detail.as_deref(), Some("1"));
+        // A schema says how many tables it has, when nothing is filtered.
+        assert_eq!(row_of(&rows, "public").detail.as_deref(), Some("2"));
+        // The lines of a structure have no menu.
+        assert!(row_of(&rows, "label").menu.is_empty());
+    }
+
+    #[test]
+    fn each_node_has_its_menu_in_groups_that_send_their_messages() {
+        let (app, id) = app();
+        let mut ui = Ui::new(true);
+        let rows = rows(&view(&mut ui, &app));
+        for label in ["Test", "public", "items", "totals"] {
+            let menu = &row_of(&rows, label).menu;
+            assert!(!menu.is_empty(), "{label}");
+            // A line between groups, never at an end nor twice in a row.
+            assert!(!menu[0].separator && !menu[menu.len() - 1].separator);
+            assert!(menu.windows(2).all(|w| !(w[0].separator && w[1].separator)));
+            // What cannot be undone is in the last group.
+            if let Some(first) = menu.iter().position(|m| m.danger) {
+                assert!(menu[first..].iter().all(|m| m.danger), "{label}");
+            }
+        }
+        let items = row_of(&rows, "items");
+        let labels: Vec<&str> = items.menu.iter().map(|m| m.label.as_str()).collect();
+        assert_eq!(labels[0], t!("db.table_open"));
+        assert_eq!(labels.iter().filter(|l| l.is_empty()).count(), 3);
+        // Each item sends what the old buttons sent.
+        let sent: Vec<DbMsg> = items
+            .menu
+            .iter()
+            .filter(|m| !m.separator)
+            .map(|m| picked(&ui, items, m))
+            .collect();
+        let (d, s, t) = (
+            "shop".to_string(),
+            "public".to_string(),
+            "items".to_string(),
+        );
+        assert!(
+            matches!(&sent[0], DbMsg::OpenTable(i, a, b, c) if (*i, a, b, c) == (id, &d, &s, &t))
+        );
+        assert!(matches!(sent[1], DbMsg::OpenDesigner(..)));
+        assert!(matches!(sent[4], DbMsg::SeedOpen(..)));
+        assert!(matches!(sent[7], DbMsg::AskEmpty(..)));
+        assert!(matches!(sent[8], DbMsg::AskDrop(_, _, _, _, Kind::Table)));
+        // A view: open, its definition, then drop it.
+        let totals = row_of(&rows, "totals");
+        let sent: Vec<DbMsg> = totals
+            .menu
+            .iter()
+            .filter(|m| !m.separator)
+            .map(|m| picked(&ui, totals, m))
+            .collect();
+        assert!(matches!(
+            sent[1],
+            DbMsg::ShowDefinition(_, _, _, _, Kind::View)
+        ));
+        assert!(matches!(sent[2], DbMsg::AskDrop(_, _, _, _, Kind::View)));
+        let source = row_of(&rows, "Test");
+        assert!(matches!(
+            picked(&ui, source, &source.menu[0]),
+            DbMsg::Reload(i) if i == id
+        ));
+    }
+
+    #[test]
+    fn the_bar_shows_the_name_and_pictos_and_nothing_that_deletes() {
+        let (mut app, id) = app();
+        app.db.tree_picked = Some(Picked::Table(
+            id,
+            "shop".into(),
+            "public".into(),
+            "items".into(),
+            Kind::Table,
+        ));
+        let mut ui = Ui::new(true);
+        let json = serde_json::to_value(view(&mut ui, &app))
+            .unwrap()
+            .to_string();
+        assert!(json.contains("\"public.items\""));
+        assert!(json.contains(&t!("db.tree_hint").to_string()));
+        let mut buttons = Vec::new();
+        buttons_of(&view(&mut Ui::new(true), &app), &mut buttons);
+        assert!(buttons.contains(&t!("db.table_modify").to_string()));
+        // These are in the menu of the row only.
+        for gone in [
+            t!("db.table_empty"),
+            t!("db.table_drop"),
+            t!("db.table_open"),
+            t!("db.table_structure"),
+            t!("db.seed"),
+        ] {
+            assert!(!buttons.contains(&gone.to_string()), "{gone}");
+        }
+    }
+
+    /// The labels of the buttons of a render.
+    fn buttons_of(node: &Node, out: &mut Vec<String>) {
+        match node {
+            Node::Button { label, .. } => out.push(label.clone()),
+            Node::Column { children, .. } | Node::Row { children, .. } => {
+                children.iter().for_each(|c| buttons_of(c, out))
+            }
+            Node::Scroll { child, .. } => buttons_of(child, out),
+            _ => {}
+        }
+    }
 }

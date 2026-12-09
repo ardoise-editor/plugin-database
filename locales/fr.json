@@ -436,5 +436,16 @@
   "db.env_import": "Remplir depuis un fichier .env…",
   "db.env_none": "Aucune source dans ce fichier (DATABASE_URL, ou DB_HOST et consorts).",
   "db.seed": "Générer des données de test…",
-  "db.settings_not_saved": "Les réglages n'ont pas pu être enregistrés"
+  "db.settings_not_saved": "Les réglages n'ont pas pu être enregistrés",
+  "db.tree_hint": "Clic droit : toutes les actions",
+  "db.tree_unique": "unique",
+  "db.tree_index": "index",
+  "db.tree_unique_index": "index unique",
+  "db.tree_foreign": "clé étrangère",
+  "db.tree_check": "check",
+  "db.show_definition": "Voir la définition",
+  "db.health_short": "Santé",
+  "db.diagram_short": "Diagramme ER",
+  "db.restore_short": "Restaurer…",
+  "db.edit_source": "Modifier la source…"
 }
