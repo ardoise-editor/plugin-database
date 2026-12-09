@@ -826,15 +826,18 @@ impl Designer {
         if self.dialect == Dialect::Sqlite && !self.creating && self.sqlite_needs_rebuild() {
             return Some(Problem::SqliteLimit);
         }
-        let keys = self
-            .constraints
-            .iter()
-            .filter(|c| c.kind == ConstraintKind::Primary && !c.dropped)
-            .count();
-        if keys > 1 {
+        if self.primary_keys() > 1 {
             return Some(Problem::SeveralKeys);
         }
         None
+    }
+
+    /// The primary keys that stay or are made (a table has one).
+    pub fn primary_keys(&self) -> usize {
+        self.constraints
+            .iter()
+            .filter(|c| c.kind == ConstraintKind::Primary && !c.dropped)
+            .count()
     }
 
     /// The statements that bring the table to what was edited, in an order

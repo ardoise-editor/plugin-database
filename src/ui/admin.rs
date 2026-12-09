@@ -428,27 +428,29 @@ fn constraints_tab(ui: &mut Ui, d: &Designer) -> Node {
         ));
         list.push(row(line).spacing(6.0));
     }
-    list.push(
-        row([
-            ui.tool(
-                t!("db.dcon_add_primary").to_string(),
-                say(DesignerMsg::ConAdd(ConstraintKind::Primary)),
-            ),
-            ui.tool(
-                t!("db.dcon_add_unique").to_string(),
-                say(DesignerMsg::ConAdd(ConstraintKind::Unique)),
-            ),
-            ui.tool(
-                t!("db.dcon_add_foreign").to_string(),
-                say(DesignerMsg::ConAdd(ConstraintKind::Foreign)),
-            ),
-            ui.tool(
-                t!("db.dcon_add_check").to_string(),
-                say(DesignerMsg::ConAdd(ConstraintKind::Check)),
-            ),
-        ])
-        .spacing(4.0),
-    );
+    // A primary key is offered only to a table without one.
+    let mut add = Vec::new();
+    if d.primary_keys() == 0 {
+        add.push(ui.tool(
+            t!("db.dcon_add_primary").to_string(),
+            say(DesignerMsg::ConAdd(ConstraintKind::Primary)),
+        ));
+    }
+    add.extend([
+        ui.tool(
+            t!("db.dcon_add_unique").to_string(),
+            say(DesignerMsg::ConAdd(ConstraintKind::Unique)),
+        ),
+        ui.tool(
+            t!("db.dcon_add_foreign").to_string(),
+            say(DesignerMsg::ConAdd(ConstraintKind::Foreign)),
+        ),
+        ui.tool(
+            t!("db.dcon_add_check").to_string(),
+            say(DesignerMsg::ConAdd(ConstraintKind::Check)),
+        ),
+    ]);
+    list.push(row(add).spacing(4.0));
     column(list).spacing(6.0)
 }
 

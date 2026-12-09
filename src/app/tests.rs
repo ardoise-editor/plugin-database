@@ -2634,3 +2634,26 @@ fn the_tables_of_the_tabs_come_back_in_their_tabs_at_the_next_run() {
         .values()
         .all(|t| ["orders", "customers"].contains(&t.table.as_str())));
 }
+
+#[test]
+fn a_primary_key_is_offered_only_to_a_table_without_one() {
+    use crate::database::designer::{Designer, DesignerTab};
+    use crate::database::protocol::ConstraintKind;
+    let shown = |d: &Designer| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::admin::designer(&mut ui, d)).unwrap()
+    };
+    let add = t!("db.dcon_add_primary").to_string();
+    // A new table starts with its key on `id`.
+    let mut d = Designer::for_new_table(1, "shop".into(), "public".into());
+    d.tab = DesignerTab::Constraints;
+    assert!(!shown(&d).contains(&add));
+    assert!(shown(&d).contains(t!("db.dcon_add_unique").as_ref()));
+    // Its key dropped: one can be added again.
+    for c in d.constraints.iter_mut() {
+        if c.kind == ConstraintKind::Primary {
+            c.dropped = true;
+        }
+    }
+    assert!(shown(&d).contains(&add));
+}
