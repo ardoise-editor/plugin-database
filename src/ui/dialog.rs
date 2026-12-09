@@ -2,7 +2,9 @@
 //! Schemas, Advanced, Driver), as in the Data Sources window of a JetBrains
 //! IDE; Test, Save, Duplicate, Delete.
 
-use ardoise_plugin::ui::{column, footer, row, separator, text, ButtonStyle, Node, TextStyle};
+use ardoise_plugin::ui::{
+    column, footer, notice, row, separator, text, ButtonStyle, Node, TextStyle, Tone,
+};
 
 use super::{choice, picked, Ui};
 use crate::database::protocol::{Auth, Dialect, SshAuth, SslMode};
@@ -95,8 +97,12 @@ pub fn view(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
     let test = match &dialog.test {
         TestState::Idle => text(""),
         TestState::Running => text(t!("db.testing").to_string()).style(TextStyle::Muted),
-        TestState::Ok(version) => text(t!("db.test_ok", version = version.as_str()).to_string()),
-        TestState::Failed(error) => text(error.clone()).style(TextStyle::Error),
+        // The answer of the server in a box of its color: green, or amber.
+        TestState::Ok(version) => notice(
+            t!("db.test_ok", version = version.as_str()).to_string(),
+            Tone::Good,
+        ),
+        TestState::Failed(error) => notice(error.clone(), Tone::Warn),
     };
     let can_test = dialog.valid() && dialog.test != TestState::Running;
     // At the left, the pictos (test, duplicate); at the right Cancel, Delete
