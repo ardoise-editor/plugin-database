@@ -57,7 +57,7 @@
   "db.console_nothing": "Rien à exécuter.",
   "db.console_queries": "Requêtes",
   "db.console_running": "Exécution…",
-  "db.console_shortcuts": "Cmd/Ctrl+Entrée lance la sélection ou la requête courante ; avec Maj, tout.",
+  "db.console_shortcuts": "Cmd/Ctrl+Entrée exécute la requête courante · avec Maj, tout",
   "db.console_title": "Console %{n}",
   "db.copy_csv": "Copier la sélection en CSV",
   "db.copy_data_failed": "La table a été créée, mais ses lignes n'ont pas été copiées :",
@@ -228,7 +228,7 @@
   "db.log_copy_error": "Copier l'erreur",
   "db.log_copy_sql": "Copier la requête",
   "db.log_empty": "Aucune commande lancée. Toutes les commandes SQL envoyées à une base sont listées ici.",
-  "db.log_internal": "Introspection",
+  "db.log_internal": "Requêtes internes",
   "db.log_older": "Afficher %{n} entrées plus anciennes",
   "db.log_reuse": "Remettre dans l'éditeur",
   "db.log_row_one": "1 ligne",
@@ -447,5 +447,12 @@
   "db.health_short": "Santé",
   "db.diagram_short": "Diagramme ER",
   "db.restore_short": "Restaurer…",
-  "db.edit_source": "Modifier la source…"
+  "db.edit_source": "Modifier la source…",
+  "db.explain_analyze_tip": "EXPLAIN ANALYZE : le serveur exécute vraiment la requête pour la mesurer",
+  "db.run_tip": "Exécuter la sélection ou la requête courante",
+  "db.saved_go": "Enregistrer",
+  "db.saved_go_tip": "Enregistrer cette requête sous un nom, dans l'onglet Enregistrées",
+  "db.log_full": "Requête entière",
+  "db.console_done_one": "1 requête exécutée en %{ms} ms.",
+  "db.console_changed_one": "1 ligne modifiée."
 }

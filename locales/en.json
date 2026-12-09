@@ -57,7 +57,7 @@
   "db.console_nothing": "Nothing to run.",
   "db.console_queries": "Queries",
   "db.console_running": "Running…",
-  "db.console_shortcuts": "Cmd/Ctrl+Enter runs the selection or the current statement; with Shift, everything.",
+  "db.console_shortcuts": "Cmd/Ctrl+Enter runs the current statement · with Shift, all of it",
   "db.console_title": "Console %{n}",
   "db.copy_csv": "Copy selection as CSV",
   "db.copy_data_failed": "The table was made, but its rows were not copied:",
@@ -228,7 +228,7 @@
   "db.log_copy_error": "Copy the error",
   "db.log_copy_sql": "Copy the query",
   "db.log_empty": "No command run yet. Every SQL command sent to a database is listed here.",
-  "db.log_internal": "Introspection",
+  "db.log_internal": "Internal queries",
   "db.log_older": "Show %{n} older entries",
   "db.log_reuse": "Put in the editor",
   "db.log_row_one": "1 row",
@@ -447,5 +447,12 @@
   "db.health_short": "Health",
   "db.diagram_short": "ER diagram",
   "db.restore_short": "Restore…",
-  "db.edit_source": "Edit the data source…"
+  "db.edit_source": "Edit the data source…",
+  "db.explain_analyze_tip": "EXPLAIN ANALYZE: the server really runs the query to measure it",
+  "db.run_tip": "Run the selection or the current statement",
+  "db.saved_go": "Save",
+  "db.saved_go_tip": "Keep this query under a name, in the Saved tab",
+  "db.log_full": "Whole query",
+  "db.console_done_one": "1 statement run in %{ms} ms.",
+  "db.console_changed_one": "1 row changed."
 }

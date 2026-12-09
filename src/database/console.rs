@@ -545,7 +545,7 @@ impl Console {
             running: false,
             abort: None,
             last: None,
-            show_internal: true,
+            show_internal: false,
             completion: None,
             selected_log: None,
             guard: None,

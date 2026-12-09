@@ -1990,12 +1990,19 @@ impl App {
                                     .map(|r| r.affected)
                                     .sum();
                                 let shown = ran.results.iter().filter(|r| r.has_rows).count();
-                                let mut said =
+                                let mut said = if ran.results.len() == 1 {
+                                    t!("db.console_done_one", ms = ms)
+                                } else {
                                     t!("db.console_done", n = ran.results.len(), ms = ms)
-                                        .to_string();
+                                }
+                                .to_string();
                                 if affected > 0 {
                                     said.push(' ');
-                                    said.push_str(&t!("db.console_changed", n = affected));
+                                    said.push_str(&if affected == 1 {
+                                        t!("db.console_changed_one")
+                                    } else {
+                                        t!("db.console_changed", n = affected)
+                                    });
                                 }
                                 if shown > 10 {
                                     said.push(' ');
