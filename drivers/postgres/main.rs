@@ -102,6 +102,74 @@ thread_local! {
     /// while the session is; anything that may change a table empties it.
     static SOURCES: RefCell<std::collections::HashMap<String, SourceInfo>> =
         RefCell::new(std::collections::HashMap::new());
+    /// The names the server gives the built-in types (`integer` for int4),
+    /// the same in every database: asked once.
+    static TYPE_NAMES: RefCell<std::collections::HashMap<u32, String>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// The first oid of what a database makes (its own types): below, the types
+/// of PostgreSQL itself.
+const FIRST_USER_OID: u32 = 16384;
+
+/// The names of types as a table shows them (`integer`, `boolean`,
+/// `character varying`), not the internal ones (`int4`, `bool`, `varchar`):
+/// the server says them, once for each built-in type. A type of the
+/// database keeps its own name.
+fn type_names(client: &mut Client, types: &[postgres::types::Type]) -> Vec<String> {
+    let missing: Vec<i64> = TYPE_NAMES.with(|known| {
+        let known = known.borrow();
+        let mut missing: Vec<i64> = types
+            .iter()
+            .filter(|t| t.oid() < FIRST_USER_OID && !known.contains_key(&t.oid()))
+            .map(|t| i64::from(t.oid()))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        missing
+    });
+    if !missing.is_empty() {
+        let started = Instant::now();
+        let sql = "SELECT o, format_type(o::oid, NULL) FROM unnest($1::int8[]) AS o";
+        match client.query(sql, &[&missing]) {
+            Ok(rows) => {
+                record_internal(sql, started, Some(rows.len() as u64), None);
+                TYPE_NAMES.with(|known| {
+                    let mut known = known.borrow_mut();
+                    for row in rows {
+                        let oid: i64 = row.get(0);
+                        let name: Option<String> = row.get(1);
+                        if let (Ok(oid), Some(name)) = (u32::try_from(oid), name) {
+                            known.insert(oid, name);
+                        }
+                    }
+                });
+            }
+            Err(e) => record_internal(sql, started, None, Some(clean(e))),
+        }
+    }
+    TYPE_NAMES.with(|known| {
+        let known = known.borrow();
+        types
+            .iter()
+            .map(|t| {
+                known
+                    .get(&t.oid())
+                    .cloned()
+                    .unwrap_or_else(|| t.name().to_string())
+            })
+            .collect()
+    })
+}
+
+/// A value as the text a table shows: `true` and `false` for a boolean,
+/// which the server writes `t` and `f` in the text of a query.
+fn shown_value(text: &str, kind: &postgres::types::Type) -> String {
+    match (kind, text) {
+        (&postgres::types::Type::BOOL, "t") => "true".to_string(),
+        (&postgres::types::Type::BOOL, "f") => "false".to_string(),
+        _ => text.to_string(),
+    }
 }
 
 type SourceInfo = (Vec<String>, bool, Option<protocol::Source>);
@@ -1302,12 +1370,19 @@ fn result_rows(client: &mut Client, request: &Request) -> Result<Value, String> 
     let limit = request.limit.max(1);
     // What the query is made of, without running it.
     let statement = client.prepare(&sql).map_err(clean)?;
+    let types: Vec<postgres::types::Type> = statement
+        .columns()
+        .iter()
+        .map(|c| c.type_().clone())
+        .collect();
+    let kinds = type_names(client, &types);
     let columns: Vec<Column> = statement
         .columns()
         .iter()
-        .map(|c| Column {
+        .zip(kinds)
+        .map(|(c, kind)| Column {
             name: c.name().to_string(),
-            kind: c.type_().name().to_string(),
+            kind,
             nullable: true,
         })
         .collect();
@@ -1332,9 +1407,10 @@ fn result_rows(client: &mut Client, request: &Request) -> Result<Value, String> 
         if let postgres::SimpleQueryMessage::Row(row) = message {
             data.push(Value::Array(
                 (0..row.len())
-                    .map(|i| match row.get(i) {
-                        Some(text) => Value::String(text.to_string()),
-                        None => Value::Null,
+                    .map(|i| match (row.get(i), types.get(i)) {
+                        (Some(text), Some(kind)) => Value::String(shown_value(text, kind)),
+                        (Some(text), None) => Value::String(text.to_string()),
+                        (None, _) => Value::Null,
                     })
                     .collect(),
             ));

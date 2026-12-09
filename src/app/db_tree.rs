@@ -225,7 +225,7 @@ impl App {
                         self.db.console.append_query(&sql);
                         self.db.console.save();
                         self.db.console.tab = database::console::ConsoleTab::Queries;
-                        self.db.console.open = true;
+                        return Task::batch([log, self.db_show_console(true)]);
                     }
                     Err(error) => self.set_status(error, true),
                 }
@@ -377,7 +377,7 @@ impl App {
                     self.db.console.append_query(&view.text);
                     self.db.console.save();
                     self.db.console.tab = database::console::ConsoleTab::Queries;
-                    self.db.console.open = true;
+                    return self.db_show_console(true);
                 }
                 Task::none()
             }

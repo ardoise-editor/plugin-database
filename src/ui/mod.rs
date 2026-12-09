@@ -468,12 +468,12 @@ pub fn window_head(app: &App, id: &str) -> (&'static str, String) {
         DESIGNER => ("table-2", t!("db.sub_designer").to_string()),
         HEALTH => ("heart-pulse", t!("db.sub_health").to_string()),
         IMPORT => ("file-input", t!("db.sub_import").to_string()),
-        COPY => ("copy-plus", t!("db.sub_copy").to_string()),
+        COPY => ("copy", t!("db.sub_copy").to_string()),
         BACKUP if db.backup.as_ref().is_some_and(|b| b.restore) => {
             ("archive-restore", t!("db.sub_restore").to_string())
         }
         BACKUP => ("hard-drive-download", t!("db.sub_backup").to_string()),
-        TEXT if db.console.guard.is_some() => ("shield-question", t!("db.sub_guard").to_string()),
+        TEXT if db.console.guard.is_some() => ("triangle-alert", t!("db.sub_guard").to_string()),
         TEXT if db.compare.is_some() => ("git-compare", t!("db.sub_compare").to_string()),
         TEXT if db.search_all.is_some() => ("search", t!("db.sub_search_all").to_string()),
         TEXT if db.confirm.is_some() => ("trash-2", t!("db.sub_confirm").to_string()),

@@ -183,6 +183,9 @@ pub enum DbMsg {
     Select(PathBuf, usize, usize),
     /// The console at the bottom: shown or hidden, its tab, its connection.
     ToggleConsole,
+    /// The console shown, whatever it was (the button of the tree: the
+    /// editor has no way to hide a panel, its own cross does).
+    ShowConsole,
     ConsoleTab(console::ConsoleTab),
     ConsoleConnection(u64),
     /// The database of the server the console runs in (empty: the connection's own).
@@ -3974,6 +3977,17 @@ mod tests {
             assert_eq!(last.rows.len(), 200);
             assert!(!last.has_more);
             assert_eq!(last.rows[0][0].as_deref(), Some("1001"));
+            // The rows of a query show as those of a table: the types by
+            // their names, a boolean in full.
+            let mut asked = at(0);
+            asked.sql = Some("SELECT id, vip, country FROM customers WHERE id = 1".into());
+            let result = rows(params.clone(), tref("public", ""), asked)
+                .await
+                .result
+                .unwrap();
+            let kinds: Vec<&str> = result.columns.iter().map(|c| c.kind.as_str()).collect();
+            assert_eq!(kinds, ["integer", "boolean", "character"]);
+            assert!(matches!(result.rows[0][1].as_deref(), Some("true" | "false")));
             // Names that need quoting.
             let odd = rows(params.clone(), tref("sales", "Order Items"), at(0))
             .await

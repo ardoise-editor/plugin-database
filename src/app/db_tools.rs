@@ -311,9 +311,8 @@ impl App {
                 self.db.console.append_query(&sql);
                 self.db.console.save();
                 self.db.console.tab = database::console::ConsoleTab::Queries;
-                self.db.console.open = true;
                 self.db.health = None;
-                Task::none()
+                self.db_show_console(true)
             }
             DbMsg::ImportOpen(conn, database, schema, table) => {
                 let Some(params) = self.db_params(conn, false) else {

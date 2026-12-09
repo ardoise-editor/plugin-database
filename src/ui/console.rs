@@ -290,7 +290,7 @@ fn saved(ui: &mut Ui, app: &App) -> Node {
 
 /// A query on one line: its blanks made one, cut after about 140
 /// characters.
-fn one_line(sql: &str) -> String {
+pub(super) fn one_line(sql: &str) -> String {
     const MAX: usize = 140;
     let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= MAX {

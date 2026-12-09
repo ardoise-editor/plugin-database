@@ -183,13 +183,22 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
     let owned = || path.to_path_buf();
     let shown = tab.page.as_ref();
     let is_query = tab.is_static_result();
+    // The total, once counted for this filter, goes with the range: one
+    // text, so the bar holds at a tab's width.
+    let total = tab
+        .total
+        .as_ref()
+        .filter(|(filter, _)| *filter == tab.where_clause() && !is_query)
+        .map(|(_, total)| *total);
     let range = match shown {
-        Some(page) if !page.rows.is_empty() => t!(
-            "db.rows_range",
-            from = page.offset + 1,
-            to = page.offset + page.rows.len() as u64
-        )
-        .to_string(),
+        Some(page) if !page.rows.is_empty() => {
+            let (from, to) = (page.offset + 1, page.offset + page.rows.len() as u64);
+            match total {
+                Some(total) => t!("db.rows_range_of", from = from, to = to, total = total),
+                None => t!("db.rows_range", from = from, to = to),
+            }
+            .to_string()
+        }
         Some(_) => t!("db.no_rows").to_string(),
         None => String::new(),
     };
@@ -203,11 +212,6 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         text(range).style(TextStyle::Muted),
     ];
     if shown.is_some() && !is_query {
-        if let Some((filter, total)) = &tab.total {
-            if *filter == tab.where_clause() {
-                bar.push(text(t!("db.rows_total", n = total).to_string()).style(TextStyle::Muted));
-            }
-        }
         bar.push(ui.tool("Σ", DbMsg::Count(owned())));
     }
     if tab.editable() && shown.is_some_and(|page| page.primary_key.is_empty()) && !is_query {
@@ -216,8 +220,11 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
     if shown.is_some() && !tab.editable() && !is_query {
         bar.push(text(t!("db.read_only_table").to_string()).style(TextStyle::Muted));
     }
+    // What waits for Commit has a line of its own, under the bar: the bar
+    // keeps its size, and nothing of it is pushed out of the tab.
     let pending = tab.pending.count();
-    if pending > 0 || tab.editing.is_some() {
+    let waiting = (pending > 0 || tab.editing.is_some()).then(|| {
+        let mut line = Vec::new();
         // Nothing is counted while the first cell is still being typed in.
         if pending > 0 {
             let count = if pending == 1 {
@@ -225,15 +232,16 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
             } else {
                 t!("db.pending", n = pending)
             };
-            bar.push(text(count.to_string()).style(TextStyle::Bold));
+            line.push(text(count.to_string()).style(TextStyle::Bold));
         }
-        bar.push(ui.tool(t!("db.revert").to_string(), DbMsg::RevertAll(owned())));
-        bar.push(ui.tool(t!("db.preview").to_string(), DbMsg::Preview(owned(), true)));
-        bar.push(ui.button_if(
+        line.push(ui.tool(t!("db.revert").to_string(), DbMsg::RevertAll(owned())));
+        line.push(ui.tool(t!("db.preview").to_string(), DbMsg::Preview(owned(), true)));
+        line.push(ui.button_if(
             t!("db.commit").to_string(),
             (!tab.committing).then(|| DbMsg::Commit(owned())),
         ));
-    }
+        row(line).spacing(6.0)
+    });
     if tab.editable() {
         bar.push(
             ui.tool(t!("db.row_add").to_string(), DbMsg::AddRow(owned()))
@@ -243,8 +251,8 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
     }
     if is_query {
         if let Some(sql) = &tab.query {
-            let line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-            bar.push(text(line).style(TextStyle::Mono));
+            // On one line, cut: a long query would push the bar out.
+            bar.push(text(super::console::one_line(sql)).style(TextStyle::Mono));
         }
         if shown.is_some_and(|page| page.has_more) {
             bar.push(
@@ -302,6 +310,7 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         }
     }
     let mut page = vec![row(bar).spacing(6.0)];
+    page.extend(waiting);
     if !is_query {
         let p = owned();
         let filter = ui.input("where", &tab.filter_text, t!("db.where_hint"), move |t| {
@@ -477,7 +486,13 @@ fn preview(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         text(t!("db.preview_hint").to_string()).style(TextStyle::Muted),
     ];
     if changes.is_empty() {
-        lines.push(text(t!("db.no_changes").to_string()).style(TextStyle::Muted));
+        // Changes that make no SQL: the table has no key to find their row.
+        let why = if tab.pending.count() == 0 {
+            t!("db.no_pending")
+        } else {
+            t!("db.no_changes")
+        };
+        lines.push(text(why.to_string()).style(TextStyle::Muted));
     }
     for change in &changes {
         lines.push(

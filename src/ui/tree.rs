@@ -29,11 +29,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
         fill(),
         ui.icon_tool("plus", t!("db.add").to_string(), DbMsg::OpenDialog(None))
             .button_style(ButtonStyle::Primary),
-        ui.icon_tool(
-            "terminal",
-            t!("db.console").to_string(),
-            DbMsg::ToggleConsole,
-        ),
+        ui.icon_tool("terminal", t!("db.console").to_string(), DbMsg::ShowConsole),
         ui.icon_tool("refresh-cw", t!("db.refresh").to_string(), DbMsg::ReloadAll),
         ui.icon_tool(
             "chevrons-up-down",

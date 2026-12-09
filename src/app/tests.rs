@@ -97,12 +97,20 @@ fn a_cell_is_typed_in_then_waits_for_the_commit() {
         tab.page.as_ref().unwrap().rows[1][1].as_deref(),
         Some("row 2")
     );
+    // Looked at first, then committed.
+    let _ = app.update(Message::Db(DbMsg::Preview(path.clone(), true)));
     let _ = app.update(Message::Db(DbMsg::Commit(path.clone())));
     assert!(app.db_tabs[&path].committing);
-    // It went well: the page is read again, clean.
+    // It went well: the page is read again, clean, and what was shown of it
+    // is gone (no window left saying there is nothing).
     let _ = app.update(Message::Db(DbMsg::Committed(path.clone(), Done::ok(1))));
     let tab = &app.db_tabs[&path];
-    assert!(tab.pending.is_empty() && !tab.committing);
+    assert!(tab.pending.is_empty() && !tab.committing && !tab.preview);
+    // Revert closes it too.
+    let _ = app.update(Message::Db(DbMsg::DeleteRow(path.clone(), 0)));
+    let _ = app.update(Message::Db(DbMsg::Preview(path.clone(), true)));
+    let _ = app.update(Message::Db(DbMsg::RevertAll(path.clone())));
+    assert!(!app.db_tabs[&path].preview);
 }
 
 #[test]
@@ -321,6 +329,42 @@ fn a_click_gives_the_focus_to_a_cell_and_moves_it() {
     // The focus is not kept when the page changes.
     let _ = app.update(Message::Db(DbMsg::RevertAll(path.clone())));
     assert_eq!(app.db_tabs[&path].selected, Some((0, 1)));
+}
+
+/// The editor was asked to show the console.
+fn console_shown(app: &App) -> bool {
+    app.effects
+        .contains(&crate::task::Effect::ShowPanel(crate::CONSOLE.into()))
+}
+
+#[test]
+fn test_data_goes_to_the_console_and_shows_it() {
+    use crate::database::protocol::{ColumnDef, Structure};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    app.db.console.editor = crate::text_editor::Content::new();
+    app.effects.clear();
+    let structure = Structure {
+        columns: vec![ColumnDef {
+            name: "label".into(),
+            kind: "text".into(),
+            nullable: false,
+            default: None,
+            identity: String::new(),
+            generated: false,
+            comment: String::new(),
+        }],
+        ..Default::default()
+    };
+    let key = (id, "shop".into(), "public".into(), "items".into());
+    let _ = app.update(Message::Db(DbMsg::SeedRead(key, Done::ok(structure))));
+    assert!(app.db.console.editor.text().contains("INSERT INTO"));
+    assert!(app.db.console.open && console_shown(&app));
+    // The button of the tree shows it again, whatever it was: one click
+    // always does what it says.
+    app.effects.clear();
+    let _ = app.update(Message::Db(DbMsg::ShowConsole));
+    assert!(app.db.console.open && console_shown(&app));
 }
 
 #[test]
@@ -553,7 +597,7 @@ fn the_console_runs_only_on_the_connection_chosen() {
 }
 
 #[test]
-fn a_failed_query_shows_the_log_and_says_which_statement() {
+fn a_failed_query_stays_in_the_editor_and_says_which_statement() {
     use crate::database::console::ConsoleTab;
     use crate::database::{DbMsg, Executed, Ran};
     let (mut app, _) = db_app(true);
@@ -579,7 +623,8 @@ fn a_failed_query_shows_the_log_and_says_which_statement() {
     )));
     let (ok, message) = app.db.console.last.clone().unwrap();
     assert!(!ok && message.contains('2') && message.contains("syntax error"));
-    assert_eq!(app.db.console.tab, ConsoleTab::Log);
+    // The editor, where the statement is marked, stays in sight.
+    assert_eq!(app.db.console.tab, ConsoleTab::Queries);
     assert_eq!(app.db.console.log.len(), 1);
     // No tab came of it.
     assert!(app.db_tabs.values().all(|t| t.query.is_none()));
@@ -613,6 +658,11 @@ fn a_risky_statement_waits_for_a_yes_before_it_runs() {
     let _ = app.update(Message::Db(DbMsg::Run(false)));
     assert!(!app.db.console.running);
     assert!(app.db.console.guard.is_some());
+    // Its window has a picto the editor draws, the red one of a risk.
+    assert_eq!(
+        crate::ui::window_head(&app, crate::ui::TEXT).0,
+        "triangle-alert"
+    );
     // Giving up leaves nothing waiting.
     let _ = app.update(Message::Db(DbMsg::GuardCancel));
     assert!(app.db.console.guard.is_none() && !app.db.console.running);
@@ -733,9 +783,11 @@ fn a_definition_is_taken_to_the_console_to_be_changed() {
         sql: true,
         image: None,
     });
+    app.effects.clear();
     let _ = app.update(Message::Db(DbMsg::TextToConsole));
     assert!(app.db.text.is_none());
-    assert!(app.db.console.open);
+    // Open, and shown by the editor: not only marked open.
+    assert!(app.db.console.open && console_shown(&app));
     assert!(app
         .db
         .console
@@ -983,10 +1035,11 @@ fn the_health_of_a_database_is_read_and_cleaned_from_its_window() {
     assert_eq!(view.error.as_deref(), Some("permission denied"));
     // A statement for the console goes there, and the window closes.
     app.db.console.editor = crate::text_editor::Content::new();
+    app.effects.clear();
     let _ = app.update(Message::Db(DbMsg::HealthToConsole(
         "DROP INDEX \"public\".\"items_label_idx\";".into(),
     )));
-    assert!(app.db.health.is_none() && app.db.console.open);
+    assert!(app.db.health.is_none() && app.db.console.open && console_shown(&app));
     assert!(app.db.console.editor.text().contains("DROP INDEX"));
     // Escape closes the window.
     let _ = app.update(Message::Db(DbMsg::OpenHealth(id, "shop".into())));
@@ -1859,7 +1912,8 @@ fn each_window_has_the_picto_and_the_line_of_its_header() {
     assert_eq!(head(&app, crate::ui::DESIGNER).0, "table-2");
     assert_eq!(head(&app, crate::ui::HEALTH).0, "heart-pulse");
     assert_eq!(head(&app, crate::ui::IMPORT).0, "file-input");
-    assert_eq!(head(&app, crate::ui::COPY).0, "copy-plus");
+    // Pictos the editor has: copy-plus and shield-question showed an empty tile.
+    assert_eq!(head(&app, crate::ui::COPY).0, "copy");
     assert_eq!(head(&app, crate::ui::BACKUP).0, "hard-drive-download");
     // A question that removes something has the red picto of a loss.
     let _ = app.update(Message::Db(DbMsg::AskEmpty(
@@ -2456,6 +2510,36 @@ fn the_pending_changes_are_counted_in_words_that_agree() {
     let _ = app.update(Message::Db(DbMsg::EditInput(path.clone(), "y".into())));
     let _ = app.update(Message::Db(DbMsg::EditCommit(path.clone())));
     assert!(shown(&app).contains(t!("db.pending", n = 2).as_ref()));
+}
+
+#[test]
+fn the_bar_of_a_table_keeps_its_size_what_waits_has_its_own_line() {
+    use crate::database::DbMsg;
+    let (mut app, path) = db_app(true);
+    // The lines of the tab, each as its text.
+    let lines = |app: &App| -> Vec<String> {
+        let mut ui = crate::ui::Ui::new(false);
+        let node = crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]);
+        let json = serde_json::to_value(&node).unwrap();
+        json["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    };
+    let commit = format!("\"{}\"", t!("db.commit"));
+    assert!(lines(&app).iter().all(|l| !l.contains(&commit)));
+    let _ = app.update(Message::Db(DbMsg::DeleteRow(path.clone(), 0)));
+    let shown = lines(&app);
+    // The bar first, without them; then the line of what waits.
+    assert!(!shown[0].contains(&commit) && !shown[0].contains(t!("db.pending_one").as_ref()));
+    assert!(shown[1].contains(&commit) && shown[1].contains(t!("db.pending_one").as_ref()));
+    // The total, counted, goes in the range.
+    let filter = app.db_tabs[&path].where_clause();
+    app.db_tabs.get_mut(&path).unwrap().total = Some((filter, 1200));
+    let range = t!("db.rows_range_of", from = 1, to = 3, total = 1200).to_string();
+    assert!(lines(&app)[0].contains(&range));
 }
 
 #[test]

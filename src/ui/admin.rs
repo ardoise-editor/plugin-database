@@ -216,15 +216,33 @@ pub fn designer(ui: &mut Ui, d: &Designer) -> Node {
     .spacing(12.0)
 }
 
+/// The widths of the columns of the designer, the same for the titles and
+/// the fields under them: the name, the type (its field and its list), not
+/// null. The default takes the rest; the comments are in General.
+const COL_NAME: f32 = 130.0;
+const COL_TYPE: f32 = 170.0;
+const COL_PICK: f32 = 34.0;
+const COL_NULL: f32 = 56.0;
+const COL_GAP: f32 = 6.0;
+/// The kind of a constraint, before its fields: they start at one place.
+const CON_KIND: f32 = 96.0;
+
+/// A cell of the designer, of a width.
+fn cell(node: Node, width: f32) -> Node {
+    column([node]).width(width)
+}
+
 fn columns_tab(ui: &mut Ui, d: &Designer) -> Node {
     let mut list = vec![row([
-        muted(t!("db.dcol_name").to_string()),
-        muted(t!("db.dcol_type").to_string()),
-        muted(t!("db.dcol_notnull").to_string()),
+        cell(muted(t!("db.dcol_name").to_string()), COL_NAME),
+        cell(
+            muted(t!("db.dcol_type").to_string()),
+            COL_TYPE + COL_GAP + COL_PICK,
+        ),
+        cell(muted(t!("db.dcol_notnull").to_string()), COL_NULL),
         muted(t!("db.dcol_default").to_string()),
-        muted(t!("db.dcol_comment").to_string()),
     ])
-    .spacing(8.0)];
+    .spacing(COL_GAP)];
     let types: Vec<String> = common_types(d.dialect)
         .iter()
         .map(|t| t.to_string())
@@ -233,8 +251,8 @@ fn columns_tab(ui: &mut Ui, d: &Designer) -> Node {
         if c.dropped {
             list.push(
                 row([
-                    muted(c.name.clone()),
-                    muted(c.kind.clone()),
+                    cell(muted(c.name.clone()), COL_NAME),
+                    cell(muted(c.kind.clone()), COL_TYPE + COL_GAP + COL_PICK),
                     text(t!("db.ddropped").to_string()).style(TextStyle::Error),
                     ui.icon_tool(
                         "rotate-ccw",
@@ -261,27 +279,31 @@ fn columns_tab(ui: &mut Ui, d: &Designer) -> Node {
             row([
                 ui.input(&format!("col_name_{i}"), &c.name, "", move |t| {
                     say(DesignerMsg::Col(i, ColField::Name, t))
-                }),
+                })
+                .width(COL_NAME),
                 ui.input(&format!("col_type_{i}"), &c.kind, "", move |t| {
                     say(DesignerMsg::Col(i, ColField::Type, t))
-                }),
+                })
+                .width(COL_TYPE),
+                // The list of the usual types, beside the field: just its arrow.
                 ui.select(&format!("col_types_{i}"), types.clone(), None, move |t| {
                     say(DesignerMsg::Col(i, ColField::Type, t))
-                }),
-                ui.checkbox(&format!("col_null_{i}"), "", !c.nullable, move |on| {
-                    say(DesignerMsg::ColNull(i, !on))
-                }),
+                })
+                .width(COL_PICK),
+                cell(
+                    ui.checkbox(&format!("col_null_{i}"), "", !c.nullable, move |on| {
+                        say(DesignerMsg::ColNull(i, !on))
+                    }),
+                    COL_NULL,
+                ),
                 default,
-                ui.input(&format!("col_comment_{i}"), &c.comment, "", move |t| {
-                    say(DesignerMsg::Col(i, ColField::Comment, t))
-                }),
                 ui.icon_tool(
                     "trash-2",
                     t!("db.ddrop").to_string(),
                     say(DesignerMsg::ColDrop(i, true)),
                 ),
             ])
-            .spacing(6.0),
+            .spacing(COL_GAP),
         );
         if c.retyped() {
             let hint = format!("\"{}\"::{}", c.name.trim(), c.kind.trim());
@@ -316,7 +338,10 @@ fn constraints_tab(ui: &mut Ui, d: &Designer) -> Node {
             };
             list.push(
                 row([
-                    text(constraint_label(c.kind)).style(TextStyle::Bold),
+                    cell(
+                        text(constraint_label(c.kind)).style(TextStyle::Bold),
+                        CON_KIND,
+                    ),
                     text(original.name.clone()).style(style),
                     text(original.definition.clone()).style(TextStyle::Mono),
                     if c.dropped {
@@ -338,7 +363,10 @@ fn constraints_tab(ui: &mut Ui, d: &Designer) -> Node {
             continue;
         }
         let mut line = vec![
-            text(constraint_label(c.kind)).style(TextStyle::Bold),
+            cell(
+                text(constraint_label(c.kind)).style(TextStyle::Bold),
+                CON_KIND,
+            ),
             ui.input(
                 &format!("con_name_{i}"),
                 &c.name,
@@ -497,30 +525,55 @@ fn indexes_tab(ui: &mut Ui, d: &Designer) -> Node {
 }
 
 fn general_tab(ui: &mut Ui, d: &Designer) -> Node {
-    column([
-        row([
-            muted(t!("db.dgen_schema").to_string()),
+    // The labels in a column of their own: the fields start at one place.
+    const LABEL: f32 = 150.0;
+    let line = |label: String, field: Node| row([cell(muted(label), LABEL), field]).spacing(8.0);
+    let mut list = vec![
+        line(
+            t!("db.dgen_schema").to_string(),
             ui.input("table_schema", &d.schema_to, "", |t| {
                 say(DesignerMsg::TableSchema(t))
             }),
-        ])
-        .spacing(8.0),
-        row([
-            muted(t!("db.dgen_name").to_string()),
+        ),
+        line(
+            t!("db.dgen_name").to_string(),
             ui.input("table_name", &d.name, "", |t| {
                 say(DesignerMsg::TableName(t))
             }),
-        ])
-        .spacing(8.0),
-        row([
-            muted(t!("db.dgen_comment").to_string()),
+        ),
+        line(
+            t!("db.dgen_comment").to_string(),
             ui.input("table_comment", &d.comment, "", |t| {
                 say(DesignerMsg::TableComment(t))
             }),
-        ])
-        .spacing(8.0),
-    ])
-    .spacing(8.0)
+        ),
+    ];
+    // The comments of the columns: here, so that the columns tab has the
+    // room for their names and types.
+    let columns: Vec<(usize, &crate::database::designer::EditColumn)> = d
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.dropped)
+        .collect();
+    if !columns.is_empty() {
+        list.push(separator());
+        list.push(text(t!("db.dcol_comments").to_string()).style(TextStyle::Bold));
+        for (i, c) in columns {
+            let name = if c.name.trim().is_empty() {
+                t!("db.dcol_unnamed").to_string()
+            } else {
+                c.name.clone()
+            };
+            list.push(line(
+                name,
+                ui.input(&format!("col_comment_{i}"), &c.comment, "", move |t| {
+                    say(DesignerMsg::Col(i, ColField::Comment, t))
+                }),
+            ));
+        }
+    }
+    column(list).spacing(8.0)
 }
 
 fn sql_tab(d: &Designer) -> Node {
@@ -761,81 +814,108 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
             String::new()
         })),
         (Some(data), HealthTab::Tables) => {
+            // Cells of a width, the same under each title; the dates of the
+            // last vacuum and analyze are said by their buttons, the size of
+            // each index by the Indexes tab: the buttons fit in the window.
+            const NAME: f32 = 130.0;
+            const NUMBER: f32 = 58.0;
+            const GAP: f32 = 6.0;
             list.push(
                 row([
-                    muted(t!("db.health_table").to_string()),
-                    muted(t!("db.health_rows").to_string()),
-                    muted(t!("db.health_size").to_string()),
-                    muted(t!("db.health_idx_size").to_string()),
-                    muted(t!("db.health_dead").to_string()),
-                    muted(t!("db.health_vacuum").to_string()),
-                    muted(t!("db.health_analyze").to_string()),
+                    cell(muted(t!("db.health_table").to_string()), NAME),
+                    cell(muted(t!("db.health_rows").to_string()), NUMBER),
+                    cell(muted(t!("db.health_size").to_string()), NUMBER),
+                    cell(muted(t!("db.health_dead").to_string()), NUMBER),
                 ])
-                .spacing(10.0),
+                .spacing(GAP),
             );
             for t in &data.tables {
                 let qualified = format!("{}.{}", quote_ident(&t.schema), quote_ident(&t.name));
                 let dirty = t.dead_rows > 1000 && t.dead_rows * 5 > t.rows.max(1);
                 let free = view.running.is_none();
+                let when = |date: &str| {
+                    if date.trim().is_empty() {
+                        "–".to_string()
+                    } else {
+                        date.to_string()
+                    }
+                };
                 list.push(
                     row([
-                        text(format!("{}.{}", t.schema, t.name)),
-                        text(t.rows.to_string()),
-                        text(human_size(t.total_size)),
-                        text(human_size(t.indexes_size)),
-                        text(t.dead_rows.to_string()).style(if dirty {
-                            TextStyle::Error
-                        } else {
-                            TextStyle::Normal
-                        }),
-                        muted(t.last_vacuum.clone()),
-                        muted(t.last_analyze.clone()),
+                        cell(text(format!("{}.{}", t.schema, t.name)), NAME),
+                        cell(text(t.rows.to_string()), NUMBER),
+                        cell(text(human_size(t.total_size)), NUMBER),
+                        cell(
+                            text(t.dead_rows.to_string()).style(if dirty {
+                                TextStyle::Error
+                            } else {
+                                TextStyle::Normal
+                            }),
+                            NUMBER,
+                        ),
                         ui.button_if(
                             clean_word(view.dialect),
                             free.then(|| {
                                 DbMsg::HealthRun(clean_statement(view.dialect, &qualified))
                             }),
-                        ),
+                        )
+                        .tooltip(t!("db.health_last_vacuum", when = when(&t.last_vacuum))),
                         ui.button_if(
                             "ANALYZE",
                             free.then(|| {
                                 DbMsg::HealthRun(analyze_statement(view.dialect, &qualified))
                             }),
-                        ),
+                        )
+                        .tooltip(t!("db.health_last_analyze", when = when(&t.last_analyze))),
                     ])
-                    .spacing(10.0),
+                    .spacing(GAP),
                 );
             }
         }
         (Some(data), HealthTab::Indexes) => {
+            const NAME: f32 = 170.0;
+            const TABLE: f32 = 150.0;
+            const NUMBER: f32 = 64.0;
+            const GAP: f32 = 6.0;
             list.push(
                 row([
-                    muted(t!("db.health_index").to_string()),
-                    muted(t!("db.health_table").to_string()),
-                    muted(t!("db.health_size").to_string()),
-                    muted(t!("db.health_scans").to_string()),
+                    cell(muted(t!("db.health_index").to_string()), NAME),
+                    cell(muted(t!("db.health_table").to_string()), TABLE),
+                    cell(muted(t!("db.health_size").to_string()), NUMBER),
+                    cell(muted(t!("db.health_scans").to_string()), NUMBER),
                 ])
-                .spacing(10.0),
+                .spacing(GAP),
             );
             for i in &data.indexes {
                 let mut line = vec![
-                    text(i.name.clone()).style(if i.unused() {
-                        TextStyle::Error
-                    } else {
-                        TextStyle::Normal
-                    }),
-                    text(format!("{}.{}", i.schema, i.table)),
-                    text(human_size(i.size)),
-                    text(if i.scans < 0 {
-                        "–".to_string()
-                    } else {
-                        i.scans.to_string()
-                    }),
+                    cell(
+                        text(i.name.clone()).style(if i.unused() {
+                            TextStyle::Error
+                        } else {
+                            TextStyle::Normal
+                        }),
+                        NAME,
+                    ),
+                    cell(text(format!("{}.{}", i.schema, i.table)), TABLE),
+                    cell(text(human_size(i.size)), NUMBER),
+                    cell(
+                        text(if i.scans < 0 {
+                            "–".to_string()
+                        } else {
+                            i.scans.to_string()
+                        }),
+                        NUMBER,
+                    ),
                 ];
+                // Never read: in red, and its DROP to read in the console.
                 if i.unused() {
-                    line.push(text(t!("db.health_unused").to_string()).style(TextStyle::Error));
-                    line.push(ui.tool(
-                        t!("db.health_drop_in_console").to_string(),
+                    line.push(ui.icon_tool(
+                        "trash-2",
+                        format!(
+                            "{} · {}",
+                            t!("db.health_unused"),
+                            t!("db.health_drop_in_console")
+                        ),
                         DbMsg::HealthToConsole(format!(
                             "DROP INDEX {}.{};",
                             quote_ident(&i.schema),
@@ -843,7 +923,7 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
                         )),
                     ));
                 }
-                list.push(row(line).spacing(10.0));
+                list.push(row(line).spacing(GAP));
             }
         }
     }

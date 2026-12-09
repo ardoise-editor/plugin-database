@@ -378,8 +378,27 @@ impl App {
                 .map(|span| text[span.start..span.end].to_string())
                 .collect();
         // The result and the log are shown where the console shows them.
+        let shown = self.db_show_console(false);
+        Task::batch([shown, self.db_run_statements(statements)])
+    }
+
+    /// Opens the console and asks the editor to show it: what is sent to it
+    /// (test data, a definition, a file) is in sight, and its button does
+    /// not need two clicks after.
+    /// `pick`: without a data source chosen, the first one is taken (not
+    /// for a file to run: it runs only where the user said).
+    pub(super) fn db_show_console(&mut self, pick: bool) -> Task<Message> {
         self.db.console.open = true;
-        self.db_run_statements(statements)
+        // One tool panel at the bottom.
+        self.plugin_bottom_yield();
+        if pick && self.db.console.connection.is_none() {
+            let first = self.db.connections.first().map(|c| c.id);
+            self.db.use_console_connection(first);
+        }
+        if self.db.driver == Driver::Unknown {
+            return self.db_probe_driver();
+        }
+        Task::none()
     }
 
     /// Why the console can't move to another connection or database now:
@@ -1467,6 +1486,8 @@ impl App {
                     tab.pending = grid::Pending::default();
                     tab.editing = None;
                     tab.notice = None;
+                    // Nothing is left to show.
+                    tab.preview = false;
                 }
                 Task::none()
             }
@@ -1519,6 +1540,8 @@ impl App {
                     Ok(_) => {
                         tab.pending = grid::Pending::default();
                         tab.notice = None;
+                        // What it showed has run: nothing is left to show.
+                        tab.preview = false;
                         // What the table is now.
                         let offset = tab.offset();
                         Task::batch([log, self.db_load_rows(path, offset)])
@@ -1555,22 +1578,13 @@ impl App {
                 }
                 Task::none()
             }
+            DbMsg::ShowConsole => self.db_show_console(true),
             DbMsg::ToggleConsole => {
-                let console = &mut self.db.console;
-                console.open = !console.open;
-                if console.open {
-                    // One tool panel at the bottom.
-                    self.plugin_bottom_yield();
-                    if self.db.console.connection.is_none() {
-                        let first = self.db.connections.first().map(|c| c.id);
-                        self.db.use_console_connection(first);
-                    }
-                    if self.db.driver == Driver::Unknown {
-                        return self.db_probe_driver();
-                    }
-                } else {
-                    console.save();
+                if !self.db.console.open {
+                    return self.db_show_console(true);
                 }
+                self.db.console.open = false;
+                self.db.console.save();
                 Task::none()
             }
             DbMsg::ConsoleTab(tab) => {
@@ -2021,9 +2035,9 @@ impl App {
                                 self.db.console.mark_error(&sql, position);
                             }
                         }
-                        if ran.failed.is_some() {
-                            self.db.console.tab = database::console::ConsoleTab::Log;
-                        }
+                        // A failure stays in sight where it was typed: the
+                        // statement marked in the editor, the error said
+                        // under it (the log keeps it too).
                     }
                 }
                 Task::batch(tasks)
