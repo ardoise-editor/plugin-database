@@ -96,8 +96,9 @@ pub fn view(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
     };
     let test = match &dialog.test {
         TestState::Idle => text(""),
-        TestState::Running => text(t!("db.testing").to_string()).style(TextStyle::Muted),
-        // The answer of the server in a box of its color: green, or amber.
+        // In a note, which the editor keeps above the footer (2.23), in
+        // sight: the answer of the server in green or amber.
+        TestState::Running => notice(t!("db.testing").to_string(), Tone::Quiet),
         TestState::Ok(version) => notice(
             t!("db.test_ok", version = version.as_str()).to_string(),
             Tone::Good,
