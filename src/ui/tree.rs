@@ -737,7 +737,7 @@ fn bar(ui: &mut Ui, app: &App, picked: &Picked) -> Node {
 
 /// A trigger as the tree says it: its name, and when it fires (`BEFORE
 /// UPDATE`), read from its definition.
-fn trigger_parts(definition: &str) -> Option<(String, String)> {
+pub(crate) fn trigger_parts(definition: &str) -> Option<(String, String)> {
     let upper = definition.to_ascii_uppercase();
     let at = upper.find("TRIGGER ")? + "TRIGGER ".len();
     let rest = definition[at..].trim_start();
@@ -771,18 +771,7 @@ fn trigger_items(
         .iter()
         .filter_map(|definition| {
             let (name, when) = trigger_parts(definition)?;
-            let quoted = crate::database::completion::quoted(&name, dialect);
-            let drop = match dialect {
-                Dialect::Postgres => format!(
-                    "DROP TRIGGER {quoted} ON {};",
-                    crate::database::ddl::typed_name(dialect, schema, table)
-                ),
-                Dialect::Mysql => format!(
-                    "DROP TRIGGER {};",
-                    crate::database::ddl::typed_name(dialect, schema, &name)
-                ),
-                _ => format!("DROP TRIGGER {quoted};"),
-            };
+            let drop = crate::database::ddl::drop_trigger(dialect, schema, table, &name);
             let show = DbMsg::ShowText(name.clone(), definition.clone());
             let groups = vec![
                 vec![action(

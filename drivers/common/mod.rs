@@ -974,10 +974,16 @@ fn query(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
             });
             continue;
         }
+        // A plan is rows, though MySQL and DuckDB cannot say so before it is
+        // run.
+        let plan = protocol::sql_words(sql, request.target.dialect)
+            .first()
+            .is_some_and(|w| w == "EXPLAIN");
         let looks_like_rows = engine
             .columns_of(sql)
             .ok()
             .flatten()
+            .or_else(|| plan.then(Vec::new))
             .filter(|_| !protocol::is_multiple(sql, request.target.dialect));
         let mut result = QueryResult {
             sql: sql.clone(),

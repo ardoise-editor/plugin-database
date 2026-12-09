@@ -44,7 +44,25 @@ struct Session {
     current: String,
     /// A transaction is open (the driver's own, or one the user began).
     in_tx: bool,
+    /// The server is MariaDB: read once, when a plan is asked.
+    mariadb: Option<bool>,
     _tunnel: Option<tunnel::Tunnel>,
+}
+
+/// A plan asked as MySQL writes it (a tree in text, `EXPLAIN ANALYZE`), as
+/// MariaDB knows it: in JSON.
+fn plan_for_mariadb(sql: &str) -> Option<String> {
+    let trimmed = sql.trim_start();
+    for (asked, said) in [
+        ("EXPLAIN FORMAT=TREE ", "EXPLAIN FORMAT=JSON "),
+        ("EXPLAIN ANALYZE ", "ANALYZE FORMAT=JSON "),
+    ] {
+        let head = trimmed.get(..asked.len())?;
+        if head.eq_ignore_ascii_case(asked) {
+            return Some(format!("{said}{}", &trimmed[asked.len()..]));
+        }
+    }
+    None
 }
 
 /// Whether a transaction is open once `sql` has run: the client cannot read
@@ -197,6 +215,7 @@ impl Session {
             server: target.host.trim().to_string(),
             current: target.database.trim().to_string(),
             in_tx: false,
+            mariadb: None,
             _tunnel: tunnel,
         })
     }
@@ -466,7 +485,15 @@ impl Engine for Session {
 
     fn fetch(&mut self, sql: &str, limit: usize) -> Result<(Vec<String>, Vec<Row>, bool), String> {
         let mut data = Vec::new();
-        let (names, more) = self.rows_of(sql, Some(limit), |_, _, row| {
+        let plan = plan_for_mariadb(sql);
+        if plan.is_some() && self.mariadb.is_none() {
+            self.mariadb = Some(self.version()?.starts_with("MariaDB"));
+        }
+        let sql = match plan {
+            Some(plan) if self.mariadb == Some(true) => plan,
+            _ => sql.to_string(),
+        };
+        let (names, more) = self.rows_of(&sql, Some(limit), |_, _, row| {
             data.push(row);
             Ok(())
         })?;
@@ -815,13 +842,35 @@ impl Engine for Session {
             .first()
             .map(|r| cell(r, 0))
             .unwrap_or_default();
+        // Its triggers, written whole (the server keeps only their body).
+        let triggers: Vec<String> = self
+            .internal(&format!(
+                "SELECT trigger_name, action_timing, event_manipulation, action_statement \
+                 FROM information_schema.triggers \
+                 WHERE event_object_schema = {s} AND event_object_table = {t} \
+                 ORDER BY action_timing, event_manipulation, action_order"
+            ))?
+            .iter()
+            .map(|r| {
+                format!(
+                    "CREATE TRIGGER {} {} {} ON {name} FOR EACH ROW {}",
+                    quote(&cell(r, 0)),
+                    cell(r, 1),
+                    cell(r, 2),
+                    cell(r, 3)
+                )
+            })
+            .collect();
         Ok(Structure {
             columns,
             constraints,
             indexes,
             comment,
             referenced_by,
-            extra: Box::default(),
+            extra: Box::new(protocol::TableExtra {
+                triggers,
+                ..Default::default()
+            }),
         })
     }
 
@@ -906,6 +955,20 @@ impl Engine for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_asked_as_mysql_writes_it_is_asked_to_mariadb_in_json() {
+        assert_eq!(
+            plan_for_mariadb("EXPLAIN FORMAT=TREE SELECT 1").as_deref(),
+            Some("EXPLAIN FORMAT=JSON SELECT 1")
+        );
+        assert_eq!(
+            plan_for_mariadb("explain analyze SELECT 1").as_deref(),
+            Some("ANALYZE FORMAT=JSON SELECT 1")
+        );
+        assert_eq!(plan_for_mariadb("SELECT 'é'"), None);
+        assert_eq!(plan_for_mariadb("EXPLAIN SELECT 1"), None);
+    }
     use serde_json::{json, Value as Json};
 
     #[test]

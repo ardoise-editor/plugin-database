@@ -842,6 +842,25 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_is_rows_though_it_cannot_be_described_first() {
+        let (_dir, path) = database();
+        for sql in [
+            "EXPLAIN (FORMAT JSON) SELECT * FROM customers",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM customers",
+        ] {
+            let ran = call(&path, json!({"op": "query", "statements": [sql]})).unwrap();
+            let result = &ran["results"][0];
+            assert_eq!(result["has_rows"], true, "{ran}");
+            assert_eq!(result["columns"][1], "explain_value");
+            let plan = result["rows"][0][1].as_str().unwrap();
+            assert!(
+                plan.contains("SEQ_SCAN") || plan.contains("TABLE_SCAN"),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
     fn statements_run_in_a_transaction_and_a_failure_says_where() {
         let (_dir, path) = database();
         let ran = call(

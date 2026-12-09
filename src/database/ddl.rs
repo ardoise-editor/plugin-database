@@ -369,6 +369,20 @@ pub fn typed_name(dialect: Dialect, schema: &str, name: &str) -> String {
     }
 }
 
+/// The statement that drops a trigger of a table, as its source writes it.
+pub fn drop_trigger(dialect: Dialect, schema: &str, table: &str, name: &str) -> String {
+    match dialect {
+        Dialect::Postgres => format!(
+            "DROP TRIGGER {} ON {};",
+            super::completion::quoted(name, dialect),
+            typed_name(dialect, schema, table)
+        ),
+        // A trigger of MySQL is in the schema, not on the table.
+        Dialect::Mysql => format!("DROP TRIGGER {};", typed_name(dialect, schema, name)),
+        _ => format!("DROP TRIGGER {};", super::completion::quoted(name, dialect)),
+    }
+}
+
 /// The parameter a column is given in a statement to fill in (`:name`): the
 /// console asks its value when the statement runs.
 fn param(column: &str) -> String {
@@ -435,7 +449,13 @@ pub fn update_template(dialect: Dialect, schema: &str, table: &str, s: &Structur
             .iter()
             .filter(|c| c.kind == kind)
             .find_map(|c| parse_constraint(kind, &c.definition))
-            .map(|p| list(&p.columns))
+            // MySQL writes its names between backquotes.
+            .map(|p| {
+                list(&p.columns)
+                    .into_iter()
+                    .map(|k| k.trim_matches('`').to_string())
+                    .collect::<Vec<_>>()
+            })
             .filter(|k| !k.is_empty())
     };
     let keys = key_of(ConstraintKind::Primary)
@@ -525,6 +545,18 @@ mod tests {
             "SELECT *\nFROM \"Order\"\nLIMIT 100;"
         );
         assert_eq!(typed_name(Dialect::Mysql, "shop", "Order"), "shop.`Order`");
+        // A key of MySQL, between backquotes, is the same key.
+        let mysql = Structure {
+            constraints: vec![ConstraintDef {
+                name: "PRIMARY".into(),
+                kind: ConstraintKind::Primary,
+                definition: "PRIMARY KEY (`id`)".into(),
+            }],
+            ..s.clone()
+        };
+        assert!(
+            update_template(Dialect::Mysql, "shop", "orders", &mysql).ends_with("WHERE id = :id;")
+        );
         // Without a key, the row is found by all its columns.
         let keyless = Structure {
             columns: vec![col("a", "text", true), col("b", "text", true)],

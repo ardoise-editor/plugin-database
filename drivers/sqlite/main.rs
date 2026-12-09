@@ -548,13 +548,28 @@ impl Engine for Session {
                 });
             }
         }
+        // Its triggers, as they were written.
+        let triggers: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 \
+                 AND sql IS NOT NULL ORDER BY name",
+            )
+            .map_err(clean)?
+            .query_map([table], |r| r.get::<_, String>(0))
+            .map_err(clean)?
+            .collect::<Result<_, _>>()
+            .map_err(clean)?;
         Ok(Structure {
             columns,
             constraints,
             indexes,
             comment: String::new(),
             referenced_by,
-            extra: Box::default(),
+            extra: Box::new(protocol::TableExtra {
+                triggers,
+                ..Default::default()
+            }),
         })
     }
 
@@ -1317,6 +1332,16 @@ mod tests {
             .any(|c| c.kind == ConstraintKind::Foreign
                 && c.definition.contains("REFERENCES \"customers\"")));
         assert_eq!(structure.indexes[0].name, "items_customer");
+        assert!(structure.extra.triggers.is_empty());
+        // A trigger, as it was written.
+        let trigger = "CREATE TRIGGER stamp AFTER INSERT ON customers BEGIN SELECT 1; END";
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!("{trigger};"))
+            .unwrap();
+        let c = call(&path, json!({"op": "structure", "table": "customers"})).unwrap();
+        let customers: Structure = serde_json::from_value(c["structure"].clone()).unwrap();
+        assert_eq!(customers.extra.triggers, vec![trigger.to_string()]);
         let c = call(&path, json!({"op": "structure", "table": "customers"})).unwrap();
         let customers: Structure = serde_json::from_value(c["structure"].clone()).unwrap();
         assert!(customers

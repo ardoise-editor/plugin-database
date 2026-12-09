@@ -1659,20 +1659,7 @@ impl App {
                     return Task::none();
                 }
                 let dialect = self.db.console.dialect;
-                let prefix = match (dialect, analyze) {
-                    // In JSON: read as a tree, with what each step takes.
-                    (database::protocol::Dialect::Postgres, true) => {
-                        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
-                    }
-                    (database::protocol::Dialect::Postgres, false) => "EXPLAIN (FORMAT JSON) ",
-                    (
-                        database::protocol::Dialect::Mysql | database::protocol::Dialect::Duckdb,
-                        true,
-                    ) => "EXPLAIN ANALYZE ",
-                    // SQLite measures nothing: its plan is all there is.
-                    (database::protocol::Dialect::Sqlite, _) => "EXPLAIN QUERY PLAN ",
-                    (_, false) => "EXPLAIN ",
-                };
+                let prefix = database::plan::prefix(dialect, analyze);
                 let statements = statements
                     .into_iter()
                     .map(|s| format!("{prefix}{s}"))

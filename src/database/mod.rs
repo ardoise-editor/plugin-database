@@ -3949,6 +3949,356 @@ mod tests {
         });
     }
 
+    /// The statements a table writes in the console (INSERT, UPDATE with
+    /// their values, SELECT) and the DROP of its trigger, run on real
+    /// sources: the variables of `live_plans` and `SE_PG_TEST`.
+    #[test]
+    #[ignore]
+    fn live_table_statements_and_triggers_run() {
+        use protocol::Dialect;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("ardoise-tpl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sqlite = dir.join("tpl.sqlite");
+        std::fs::write(&sqlite, b"").unwrap();
+        let server = |var: &str| {
+            let spec = std::env::var(var).ok()?;
+            let p: Vec<String> = spec.split(':').map(String::from).collect();
+            Some((
+                p[0].clone(),
+                p[1].parse::<u16>().ok()?,
+                p[2].clone(),
+                p[3].clone(),
+                p[4].clone(),
+            ))
+        };
+        let mut sources = Vec::new();
+        if std::env::var("ARDOISE_DB_DRIVER_SQLITE").is_ok() {
+            let file = sqlite.display().to_string();
+            sources.push((
+                Dialect::Sqlite,
+                "main",
+                (String::new(), 0, file, String::new(), String::new()),
+            ));
+        }
+        if std::env::var("ARDOISE_DB_DRIVER_DUCKDB").is_ok() {
+            // The driver opens a file that is: made by attaching it.
+            let file = dir.join("tpl.duckdb").display().to_string();
+            let memory = Params {
+                target: Target {
+                    dialect: Dialect::Duckdb,
+                    database: ":memory:".into(),
+                    ..Target::default()
+                },
+                scope: Scope::default(),
+                driver: String::new(),
+                browse: None,
+            };
+            let made = runtime.block_on(run_statements(
+                memory,
+                vec![
+                    format!("ATTACH '{file}' AS made"),
+                    "DETACH made".to_string(),
+                ],
+            ));
+            assert!(made.result.unwrap().failed.is_none());
+            sources.push((
+                Dialect::Duckdb,
+                "main",
+                (String::new(), 0, file, String::new(), String::new()),
+            ));
+        }
+        if std::env::var("ARDOISE_DB_DRIVER").is_ok() {
+            if let Some(target) = server("SE_PG_TEST") {
+                sources.push((Dialect::Postgres, "public", target));
+            }
+        }
+        if std::env::var("ARDOISE_DB_DRIVER_MYSQL").is_ok() {
+            for var in ["SE_MY_TEST", "SE_MARIA_TEST"] {
+                if let Some(target) = server(var) {
+                    sources.push((Dialect::Mysql, "", target));
+                }
+            }
+        }
+        let table = "Tpl Items";
+        let mut seen = Vec::new();
+        for (dialect, schema, (host, port, database, user, password)) in sources {
+            let schema = if schema.is_empty() {
+                database.clone()
+            } else {
+                schema.to_string()
+            };
+            let params = Params {
+                target: Target {
+                    dialect,
+                    host,
+                    port,
+                    database: database.clone(),
+                    user,
+                    password,
+                    ..Target::default()
+                },
+                scope: Scope::default(),
+                driver: String::new(),
+                browse: None,
+            };
+            let name = ddl::typed_name(dialect, &schema, table);
+            let run = |statements: Vec<String>| {
+                let ran = runtime
+                    .block_on(run_statements(params.clone(), statements.clone()))
+                    .result
+                    .unwrap();
+                assert!(
+                    ran.failed.is_none(),
+                    "{dialect:?} {statements:?}: {:?}",
+                    ran.failed
+                );
+                ran
+            };
+            let trigger = match dialect {
+                // DuckDB has no triggers.
+                Dialect::Duckdb => Vec::new(),
+                Dialect::Sqlite => vec![format!(
+                    "CREATE TRIGGER tpl_touch AFTER UPDATE ON {name} BEGIN SELECT 1; END"
+                )],
+                Dialect::Mysql => vec![format!(
+                    "CREATE TRIGGER tpl_touch BEFORE UPDATE ON {name} FOR EACH ROW SET NEW.qty = NEW.qty"
+                )],
+                _ => vec![
+                    "CREATE OR REPLACE FUNCTION tpl_touch_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$".to_string(),
+                    format!("CREATE TRIGGER tpl_touch BEFORE UPDATE ON {name} FOR EACH ROW EXECUTE FUNCTION tpl_touch_f()"),
+                ],
+            };
+            let mut setup = vec![
+                format!("DROP TABLE IF EXISTS {name}"),
+                format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, label TEXT, qty INTEGER)"),
+            ];
+            setup.extend(trigger);
+            run(setup);
+            let table_ref = TableRef {
+                database: database.clone(),
+                schema: schema.clone(),
+                table: table.into(),
+            };
+            let structure = runtime
+                .block_on(structure(params.clone(), table_ref.clone()))
+                .result
+                .unwrap();
+            let triggered = dialect != Dialect::Duckdb;
+            // The trigger is read, its name and when it fires.
+            assert_eq!(
+                structure.extra.triggers.len(),
+                usize::from(triggered),
+                "{dialect:?}"
+            );
+            let trigger = if triggered {
+                let (trigger, when) = crate::ui::tree::trigger_parts(&structure.extra.triggers[0])
+                    .unwrap_or_else(|| panic!("{dialect:?}: {:?}", structure.extra.triggers));
+                assert_eq!(trigger, "tpl_touch");
+                assert!(when.ends_with("UPDATE"), "{dialect:?}: {when}");
+                trigger
+            } else {
+                String::new()
+            };
+            // The statements to fill in, filled in and run.
+            let filled = |sql: String, values: &[(&str, &str)]| {
+                let statements = vec![sql];
+                let names = console::placeholders(&statements, dialect);
+                let values: Vec<String> = names
+                    .iter()
+                    .map(|n| {
+                        values
+                            .iter()
+                            .find(|(k, _)| format!(":{k}") == *n)
+                            .map(|(_, v)| v.to_string())
+                            .unwrap_or_else(|| panic!("{dialect:?}: {n}"))
+                    })
+                    .collect();
+                console::bind(&statements, dialect, &names, &values)
+            };
+            let insert = ddl::insert_template(dialect, &schema, table, &structure);
+            run(filled(insert, &[("id", "1"), ("label", "a"), ("qty", "2")]));
+            let update = ddl::update_template(dialect, &schema, table, &structure);
+            let ran = run(filled(update, &[("id", "1"), ("label", "b"), ("qty", "3")]));
+            assert_eq!(ran.results[0].affected, 1, "{dialect:?}");
+            let page = runtime
+                .block_on(rows(params.clone(), table_ref.clone(), at(0)))
+                .result
+                .unwrap();
+            assert_eq!(page.rows[0][1].as_deref(), Some("b"), "{dialect:?}");
+            let select = ddl::select_template(dialect, &schema, table);
+            run(vec![select]);
+            // Its DROP, as the menu writes it.
+            if triggered {
+                run(vec![ddl::drop_trigger(dialect, &schema, table, &trigger)]);
+            }
+            let after = runtime
+                .block_on(super::structure(params.clone(), table_ref))
+                .result
+                .unwrap();
+            assert!(after.extra.triggers.is_empty(), "{dialect:?}");
+            let mut cleanup = vec![format!("DROP TABLE {name}")];
+            if dialect == Dialect::Postgres {
+                cleanup.push("DROP FUNCTION tpl_touch_f()".into());
+            }
+            run(cleanup);
+            seen.push(format!("{dialect:?}"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("statements run on: {seen:?}");
+    }
+
+    /// The plans of SQLite, DuckDB, MySQL and MariaDB read as trees, through
+    /// their drivers: `ARDOISE_DB_DRIVER_SQLITE=…/ardoise-db-sqlite
+    /// ARDOISE_DB_DRIVER_DUCKDB=…/ardoise-db-duckdb
+    /// ARDOISE_DB_DRIVER_MYSQL=…/ardoise-db-mysql
+    /// SE_MY_TEST=127.0.0.1:3306:shop:root:secret SE_MARIA_TEST=… cargo test
+    /// live_plans -- --ignored`. Each source is tried when its driver (and
+    /// server) is given.
+    #[test]
+    #[ignore]
+    fn live_plans_are_read_as_trees() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("ardoise-plans-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sqlite = dir.join("plans.sqlite");
+        std::fs::write(&sqlite, b"").unwrap();
+        let server = |var: &str| {
+            let spec = std::env::var(var).ok()?;
+            let p: Vec<String> = spec.split(':').map(String::from).collect();
+            Some((
+                p[0].clone(),
+                p[1].parse::<u16>().ok()?,
+                p[2].clone(),
+                p[3].clone(),
+                p[4].clone(),
+            ))
+        };
+        let mut sources = Vec::new();
+        if std::env::var("ARDOISE_DB_DRIVER_SQLITE").is_ok() {
+            let file = sqlite.display().to_string();
+            sources.push((
+                protocol::Dialect::Sqlite,
+                (String::new(), 0, file, String::new(), String::new()),
+            ));
+        }
+        if std::env::var("ARDOISE_DB_DRIVER_DUCKDB").is_ok() {
+            sources.push((
+                protocol::Dialect::Duckdb,
+                (
+                    String::new(),
+                    0,
+                    ":memory:".into(),
+                    String::new(),
+                    String::new(),
+                ),
+            ));
+        }
+        if std::env::var("ARDOISE_DB_DRIVER_MYSQL").is_ok() {
+            for var in ["SE_MY_TEST", "SE_MARIA_TEST"] {
+                if let Some(target) = server(var) {
+                    sources.push((protocol::Dialect::Mysql, target));
+                }
+            }
+        }
+        let query = "SELECT c.name, sum(o.total) FROM c JOIN o ON o.c_id = c.id WHERE o.total > 1 GROUP BY c.name ORDER BY 2";
+        let mut seen = Vec::new();
+        for (dialect, (host, port, database, user, password)) in sources {
+            let params = Params {
+                target: Target {
+                    dialect,
+                    host,
+                    port,
+                    database,
+                    user,
+                    password,
+                    ..Target::default()
+                },
+                scope: Scope::default(),
+                driver: String::new(),
+                browse: None,
+            };
+            for analyze in [false, true] {
+                if dialect == protocol::Dialect::Sqlite && analyze {
+                    continue;
+                }
+                // In one call: a DuckDB in memory is gone after it.
+                let statements: Vec<String> = [
+                    "DROP TABLE IF EXISTS o",
+                    "DROP TABLE IF EXISTS c",
+                    "CREATE TABLE c (id INTEGER PRIMARY KEY, name TEXT)",
+                    "CREATE TABLE o (id INTEGER PRIMARY KEY, c_id INTEGER, total INTEGER)",
+                    "INSERT INTO c VALUES (1, 'a'), (2, 'b')",
+                    "INSERT INTO o VALUES (1, 1, 10), (2, 2, 20), (3, 1, 5)",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .chain([format!("{}{query}", plan::prefix(dialect, analyze))])
+                .collect();
+                let ran = runtime
+                    .block_on(run_statements(params.clone(), statements))
+                    .result
+                    .unwrap();
+                assert!(
+                    ran.failed.is_none(),
+                    "{dialect:?} {analyze}: {:?}",
+                    ran.failed
+                );
+                let result = ran.results.last().unwrap();
+                let plan = plan::read(dialect, result)
+                    .unwrap_or_else(|| panic!("{dialect:?} {analyze}: {:?}", result.rows));
+                assert_eq!(plan.sql, query);
+                assert_eq!(plan.measured, analyze);
+                // A tree, not a list: steps under steps, the tables in it.
+                fn labels(nodes: &[plan::PlanNode], out: &mut Vec<String>, depth: usize) -> usize {
+                    let mut deepest = depth;
+                    for n in nodes {
+                        out.push(n.label.to_lowercase());
+                        deepest = deepest.max(labels(&n.children, out, depth + 1));
+                    }
+                    deepest
+                }
+                let mut all = Vec::new();
+                let depth = labels(&plan.nodes, &mut all, 1);
+                if dialect != protocol::Dialect::Sqlite {
+                    assert!(depth >= 3, "{dialect:?} {analyze}: {all:?}");
+                    fn shares(nodes: &[plan::PlanNode]) -> usize {
+                        nodes
+                            .iter()
+                            .map(|n| usize::from(n.share.is_some()) + shares(&n.children))
+                            .sum()
+                    }
+                    // DuckDB says no cost: only its measured plan has shares.
+                    let estimated_duckdb = !analyze && dialect == protocol::Dialect::Duckdb;
+                    assert!(
+                        shares(&plan.nodes) > 0 || estimated_duckdb,
+                        "{dialect:?} {analyze}: no share"
+                    );
+                }
+                assert!(
+                    all.iter()
+                        .any(|l| l.contains(" o") || l.ends_with(".o") || l.contains("scan o")),
+                    "{dialect:?} {analyze}: {all:?}"
+                );
+                if analyze {
+                    assert!(!plan.summary.is_empty(), "{dialect:?}: no summary");
+                }
+                seen.push(format!(
+                    "{dialect:?}{}",
+                    if analyze { " measured" } else { "" }
+                ));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("plans read: {seen:?}");
+    }
+
     /// Against a real server, with the driver built next to the app:
     /// `ARDOISE_DB_DRIVER=target/debug/ardoise-db-postgres
     /// SE_PG_TEST=127.0.0.1:55432:shop:dev:secret cargo test live_postgres
