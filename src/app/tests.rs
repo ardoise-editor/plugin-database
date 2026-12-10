@@ -97,12 +97,20 @@ fn a_cell_is_typed_in_then_waits_for_the_commit() {
         tab.page.as_ref().unwrap().rows[1][1].as_deref(),
         Some("row 2")
     );
+    // Looked at first, then committed.
+    let _ = app.update(Message::Db(DbMsg::Preview(path.clone(), true)));
     let _ = app.update(Message::Db(DbMsg::Commit(path.clone())));
     assert!(app.db_tabs[&path].committing);
-    // It went well: the page is read again, clean.
+    // It went well: the page is read again, clean, and what was shown of it
+    // is gone (no window left saying there is nothing).
     let _ = app.update(Message::Db(DbMsg::Committed(path.clone(), Done::ok(1))));
     let tab = &app.db_tabs[&path];
-    assert!(tab.pending.is_empty() && !tab.committing);
+    assert!(tab.pending.is_empty() && !tab.committing && !tab.preview);
+    // Revert closes it too.
+    let _ = app.update(Message::Db(DbMsg::DeleteRow(path.clone(), 0)));
+    let _ = app.update(Message::Db(DbMsg::Preview(path.clone(), true)));
+    let _ = app.update(Message::Db(DbMsg::RevertAll(path.clone())));
+    assert!(!app.db_tabs[&path].preview);
 }
 
 #[test]
@@ -281,6 +289,16 @@ fn a_date_is_picked_then_becomes_an_edit_and_null_too() {
     let _ = app.update(Message::Db(DbMsg::OpenPicker(path.clone(), 0, 1)));
     assert!(app.db_tabs[&path].picker.is_none());
     let _ = app.update(Message::Db(DbMsg::OpenPicker(path.clone(), 0, 2)));
+    // A year at a time too, and every day in a box of the width of its name.
+    let mut ui = crate::ui::Ui::new(false);
+    let shown = serde_json::to_string(&crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]))
+        .unwrap();
+    assert!(shown.contains("\"«\"") && shown.contains("\"»\""));
+    assert!(shown.matches("\"width\":48.0").count() >= 7 + 28, "{shown}");
+    let year = app.db_tabs[&path].picker.as_ref().unwrap().year;
+    let _ = app.update(Message::Db(DbMsg::PickerShift(path.clone(), -12)));
+    assert_eq!(app.db_tabs[&path].picker.as_ref().unwrap().year, year - 1);
+    let _ = app.update(Message::Db(DbMsg::PickerShift(path.clone(), 12)));
     let _ = app.update(Message::Db(DbMsg::PickerShift(path.clone(), 1)));
     let _ = app.update(Message::Db(DbMsg::PickerDay(path.clone(), 15)));
     // A date has no time to type: this is ignored in the value.
@@ -321,6 +339,42 @@ fn a_click_gives_the_focus_to_a_cell_and_moves_it() {
     // The focus is not kept when the page changes.
     let _ = app.update(Message::Db(DbMsg::RevertAll(path.clone())));
     assert_eq!(app.db_tabs[&path].selected, Some((0, 1)));
+}
+
+/// The editor was asked to show the console.
+fn console_shown(app: &App) -> bool {
+    app.effects
+        .contains(&crate::task::Effect::ShowPanel(crate::CONSOLE.into()))
+}
+
+#[test]
+fn test_data_goes_to_the_console_and_shows_it() {
+    use crate::database::protocol::{ColumnDef, Structure};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    app.db.console.editor = crate::text_editor::Content::new();
+    app.effects.clear();
+    let structure = Structure {
+        columns: vec![ColumnDef {
+            name: "label".into(),
+            kind: "text".into(),
+            nullable: false,
+            default: None,
+            identity: String::new(),
+            generated: false,
+            comment: String::new(),
+        }],
+        ..Default::default()
+    };
+    let key = (id, "shop".into(), "public".into(), "items".into());
+    let _ = app.update(Message::Db(DbMsg::SeedRead(key, Done::ok(structure))));
+    assert!(app.db.console.editor.text().contains("INSERT INTO"));
+    assert!(app.db.console.open && console_shown(&app));
+    // The button of the tree shows it again, whatever it was: one click
+    // always does what it says.
+    app.effects.clear();
+    let _ = app.update(Message::Db(DbMsg::ShowConsole));
+    assert!(app.db.console.open && console_shown(&app));
 }
 
 #[test]
@@ -553,7 +607,7 @@ fn the_console_runs_only_on_the_connection_chosen() {
 }
 
 #[test]
-fn a_failed_query_shows_the_log_and_says_which_statement() {
+fn a_failed_query_stays_in_the_editor_and_says_which_statement() {
     use crate::database::console::ConsoleTab;
     use crate::database::{DbMsg, Executed, Ran};
     let (mut app, _) = db_app(true);
@@ -579,7 +633,8 @@ fn a_failed_query_shows_the_log_and_says_which_statement() {
     )));
     let (ok, message) = app.db.console.last.clone().unwrap();
     assert!(!ok && message.contains('2') && message.contains("syntax error"));
-    assert_eq!(app.db.console.tab, ConsoleTab::Log);
+    // The editor, where the statement is marked, stays in sight.
+    assert_eq!(app.db.console.tab, ConsoleTab::Queries);
     assert_eq!(app.db.console.log.len(), 1);
     // No tab came of it.
     assert!(app.db_tabs.values().all(|t| t.query.is_none()));
@@ -613,6 +668,11 @@ fn a_risky_statement_waits_for_a_yes_before_it_runs() {
     let _ = app.update(Message::Db(DbMsg::Run(false)));
     assert!(!app.db.console.running);
     assert!(app.db.console.guard.is_some());
+    // Its window has a picto the editor draws, the red one of a risk.
+    assert_eq!(
+        crate::ui::window_head(&app, crate::ui::TEXT).0,
+        "triangle-alert"
+    );
     // Giving up leaves nothing waiting.
     let _ = app.update(Message::Db(DbMsg::GuardCancel));
     assert!(app.db.console.guard.is_none() && !app.db.console.running);
@@ -732,10 +792,13 @@ fn a_definition_is_taken_to_the_console_to_be_changed() {
         text: "CREATE OR REPLACE VIEW v AS SELECT 1;".into(),
         sql: true,
         image: None,
+        source: None,
     });
+    app.effects.clear();
     let _ = app.update(Message::Db(DbMsg::TextToConsole));
     assert!(app.db.text.is_none());
-    assert!(app.db.console.open);
+    // Open, and shown by the editor: not only marked open.
+    assert!(app.db.console.open && console_shown(&app));
     assert!(app
         .db
         .console
@@ -748,9 +811,52 @@ fn a_definition_is_taken_to_the_console_to_be_changed() {
         text: "hello".into(),
         sql: false,
         image: None,
+        source: None,
     });
     let _ = app.update(Message::Db(DbMsg::TextToConsole));
     assert!(app.db.text.is_some());
+}
+
+#[test]
+fn the_console_goes_to_the_data_source_of_what_it_is_given() {
+    use crate::database::{Dialog, Field, Picked};
+    let (mut app, _) = db_app(true);
+    let first = app.db.connections[0].id;
+    let mut form = Dialog::new();
+    form.set(Field::Name, "Other".into());
+    form.set(Field::User, "dev".into());
+    form.set(Field::Password, "secret".into());
+    let second = app.db.apply(&form).unwrap();
+    assert_ne!(first, second);
+    // A node of the second source clicked: the console opens on it.
+    let _ = app.update(Message::Db(DbMsg::Picked(Picked::Connection(second))));
+    let _ = app.update(Message::Db(DbMsg::ToggleConsole));
+    assert_eq!(app.db.console.connection, Some(second));
+    // Open, it stays where the user put it.
+    let _ = app.update(Message::Db(DbMsg::ConsoleConnection(first)));
+    let _ = app.update(Message::Db(DbMsg::Picked(Picked::Connection(second))));
+    let _ = app.update(Message::Db(DbMsg::ShowConsole));
+    assert_eq!(app.db.console.connection, Some(first));
+    // A definition of the second source: the console goes there, in its
+    // database.
+    app.db.text = Some(crate::database::TextView {
+        title: "public.v".into(),
+        text: "CREATE VIEW v AS SELECT 1;".into(),
+        sql: true,
+        image: None,
+        source: Some((second, "archive".into())),
+    });
+    let _ = app.update(Message::Db(DbMsg::TextToConsole));
+    assert_eq!(app.db.console.connection, Some(second));
+    assert_eq!(app.db.console.database, "archive");
+    // So does SQL of an object of the tree.
+    let _ = app.update(Message::Db(DbMsg::ObjectToConsole(
+        first,
+        "shop".into(),
+        "SELECT 1;".into(),
+    )));
+    assert_eq!(app.db.console.connection, Some(first));
+    assert_eq!(app.db.console.database, "shop");
 }
 
 #[test]
@@ -983,14 +1089,110 @@ fn the_health_of_a_database_is_read_and_cleaned_from_its_window() {
     assert_eq!(view.error.as_deref(), Some("permission denied"));
     // A statement for the console goes there, and the window closes.
     app.db.console.editor = crate::text_editor::Content::new();
+    app.effects.clear();
     let _ = app.update(Message::Db(DbMsg::HealthToConsole(
         "DROP INDEX \"public\".\"items_label_idx\";".into(),
     )));
-    assert!(app.db.health.is_none() && app.db.console.open);
+    assert!(app.db.health.is_none() && app.db.console.open && console_shown(&app));
     assert!(app.db.console.editor.text().contains("DROP INDEX"));
     // Escape closes the window.
     let _ = app.update(Message::Db(DbMsg::OpenHealth(id, "shop".into())));
     assert!(app.close_window(Window::Health) && app.db.health.is_none());
+}
+
+#[test]
+fn the_health_of_each_system_says_what_it_knows_in_its_own_words() {
+    use crate::database::protocol::{Dialect, Health, IndexHealth, TableHealth};
+    use crate::database::DbMsg;
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    let data = Health {
+        database_size: 1 << 20,
+        tables: vec![TableHealth {
+            schema: "shop".into(),
+            name: "orders".into(),
+            rows: 2000,
+            table_size: 0,
+            indexes_size: 0,
+            total_size: 0,
+            dead_rows: 0,
+            last_vacuum: String::new(),
+            last_analyze: String::new(),
+        }],
+        indexes: vec![IndexHealth {
+            schema: "shop".into(),
+            table: "orders".into(),
+            name: "orders_note".into(),
+            size: 0,
+            scans: 0,
+            unique: false,
+            primary: false,
+        }],
+    };
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::admin::health(
+            &mut ui,
+            app.db.health.as_ref().unwrap(),
+        ))
+        .unwrap()
+    };
+    let open = |app: &mut App, dialect| {
+        app.db
+            .connections
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .dialect = dialect;
+        let _ = app.update(Message::Db(DbMsg::OpenHealth(id, "shop".into())));
+        let _ = app.update(Message::Db(DbMsg::HealthLoaded(Done::ok(data.clone()))));
+    };
+    // MySQL: its quotes, its OPTIMIZE; no dead rows (PostgreSQL's).
+    open(&mut app, Dialect::Mysql);
+    let json = shown(&app);
+    assert!(!json.contains(&t!("db.health_dead").to_string()), "{json}");
+    assert!(json.contains(&t!("db.health_size").to_string()));
+    assert_eq!(
+        crate::ui::admin::clean_statement(Dialect::Mysql, "`shop`.`orders`"),
+        "OPTIMIZE TABLE `shop`.`orders`"
+    );
+    assert!(json.contains("OPTIMIZE"));
+    assert_eq!(
+        crate::ui::admin::drop_index_statement(Dialect::Mysql, &data.indexes[0]),
+        "DROP INDEX `orders_note` ON `shop`.`orders`;"
+    );
+    // What runs is what the button says, in the quotes of MySQL.
+    let _ = app.update(Message::Db(DbMsg::HealthRun(
+        "ANALYZE TABLE `shop`.`orders`".into(),
+    )));
+    let _ = app.update(Message::Db(DbMsg::HealthRan(Done::ok(
+        crate::database::Ran {
+            results: Vec::new(),
+            failed: None,
+            position: None,
+            in_transaction: false,
+        },
+    ))));
+    let view = app.db.health.as_ref().unwrap();
+    assert_eq!(view.done.as_deref(), Some("ANALYZE TABLE `shop`.`orders`"));
+    assert!(shown(&app).contains(
+        &t!(
+            "db.health_done",
+            statement = "ANALYZE TABLE `shop`.`orders`"
+        )
+        .to_string()
+    ));
+    // DuckDB gives no size of a table nor of an index.
+    open(&mut app, Dialect::Duckdb);
+    let json = shown(&app);
+    assert!(!json.contains(&t!("db.health_size").to_string()), "{json}");
+    assert!(!json.contains(&t!("db.health_dead").to_string()));
+    assert!(json.contains("CHECKPOINT"));
+    // PostgreSQL: all of it.
+    open(&mut app, Dialect::Postgres);
+    let json = shown(&app);
+    assert!(json.contains(&t!("db.health_dead").to_string()));
+    assert!(json.contains(&t!("db.health_size").to_string()));
 }
 
 #[test]
@@ -1031,6 +1233,20 @@ fn a_file_is_read_mapped_and_imported_into_a_table() {
     let im = app.db.import.as_ref().unwrap();
     assert_eq!(im.delimiter, ';');
     assert_eq!(im.sample.names, vec!["ID", "Label", "other"]);
+    // The window says which table (two schemas may have one of the name),
+    // and the encodings are a list.
+    assert_eq!(
+        crate::ui::admin::import_title(im),
+        t!("db.import_title", table = "public.items").to_string()
+    );
+    let mut ui = crate::ui::Ui::new(false);
+    let shown = serde_json::to_value(crate::ui::admin::import(&mut ui, im)).unwrap();
+    let text = shown.to_string();
+    assert!(text.contains(r#""id":"encoding""#), "{text}");
+    assert!(
+        text.contains("Windows-1252") && text.contains(r#""selected":"UTF-8""#),
+        "{text}"
+    );
     assert_eq!(
         im.mapping,
         vec![Some("id".to_string()), Some("label".to_string()), None]
@@ -1059,6 +1275,23 @@ fn a_file_is_read_mapped_and_imported_into_a_table() {
     let _ = app.update(Message::Db(DbMsg::ImportRun));
     let _ = app.update(Message::Db(DbMsg::ImportDone(Done::ok(2))));
     assert_eq!(app.db.import.as_ref().unwrap().imported, Some(2));
+    // Done: the window is closed, and a second click does not import the
+    // rows twice.
+    let mut ui = crate::ui::Ui::new(false);
+    let shown = serde_json::to_value(crate::ui::admin::import(
+        &mut ui,
+        app.db.import.as_ref().unwrap(),
+    ))
+    .unwrap();
+    let footer = shown["children"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(footer["end"][0]["label"], t!("db.close").to_string());
+    assert_eq!(footer["end"][1]["label"], t!("db.import_run").to_string());
+    assert_eq!(footer["end"][1]["enabled"], false, "{footer}");
     assert!(app.close_window(Window::Import) && app.db.import.is_none());
 }
 
@@ -1074,9 +1307,10 @@ fn a_table_is_copied_to_another_source_from_its_window() {
         "items".into(),
     )));
     let copy = app.db.copy_table.as_ref().expect("the window opens");
+    // Into its own source first: under a name of its own.
     assert_eq!(
         (copy.name.as_str(), copy.schema.as_str()),
-        ("items", "public")
+        ("items_copy", "public")
     );
     assert!(copy.with_data && copy.dest == Some(id));
     // Nothing goes without a name.
@@ -1113,6 +1347,16 @@ fn a_table_is_copied_to_another_source_from_its_window() {
     };
     let _ = app.update(Message::Db(DbMsg::CopyDone(Box::new(done))));
     assert_eq!(app.db.copy_table.as_ref().unwrap().copied, Some(0));
+    // Done: its button closes it, nothing left to cancel.
+    let mut ui = crate::ui::Ui::new(true);
+    let shown = serde_json::to_string(&crate::ui::admin::copy(
+        &mut ui,
+        &app.db,
+        app.db.copy_table.as_ref().unwrap(),
+    ))
+    .unwrap();
+    assert!(shown.contains(&format!("\"{}\"", t!("db.close"))));
+    assert!(!shown.contains(&format!("\"{}\"", t!("db.cancel_dialog"))));
     assert!(app.close_window(Window::Copy) && app.db.copy_table.is_none());
 }
 
@@ -1140,6 +1384,14 @@ fn a_backup_and_a_restore_are_asked_for_in_one_window() {
     assert!(spec.data_only && !spec.schema_only);
     let _ = app.update(Message::Db(DbMsg::BackupFlag(BackupFlag::Plain, true)));
     assert_eq!(app.db.backup.as_ref().unwrap().spec.format, "plain");
+    // A SQL backup may drop what it makes first, when it is run.
+    let mut ui = crate::ui::Ui::new(false);
+    let shown = serde_json::to_string(&crate::ui::admin::backup(
+        &mut ui,
+        app.db.backup.as_ref().unwrap(),
+    ))
+    .unwrap();
+    assert!(shown.contains(t!("db.backup_clean").as_ref()));
     let _ = app.update(Message::Db(DbMsg::BackupPicked(Some("/tmp/x.sql".into()))));
     let _ = app.update(Message::Db(DbMsg::BackupRun));
     assert!(app.db.backup.as_ref().unwrap().running);
@@ -1158,6 +1410,18 @@ fn a_backup_and_a_restore_are_asked_for_in_one_window() {
         app.db.backup.as_ref().unwrap().done.as_deref(),
         Some("4.2 KB")
     );
+    // Done, the window is closed, not cancelled.
+    let mut ui = crate::ui::Ui::new(false);
+    let shown = serde_json::to_string(&crate::ui::admin::backup(
+        &mut ui,
+        app.db.backup.as_ref().unwrap(),
+    ))
+    .unwrap();
+    assert!(
+        shown.contains(&format!("\"{}\"", t!("db.close"))),
+        "{shown}"
+    );
+    assert!(!shown.contains(&format!("\"{}\"", t!("db.cancel_dialog"))));
     assert!(app.close_window(Window::Backup) && app.db.backup.is_none());
     // A restore reads its backup in one transaction by default.
     let _ = app.update(Message::Db(DbMsg::BackupOpen(
@@ -1169,6 +1433,59 @@ fn a_backup_and_a_restore_are_asked_for_in_one_window() {
     )));
     let b = app.db.backup.as_ref().unwrap();
     assert!(b.restore && b.spec.single_transaction && !b.spec.clean);
+    // In PostgreSQL a restore on a schema goes into its database; in MySQL
+    // the schema is the database.
+    let open_on = |app: &mut App| {
+        let _ = app.update(Message::Db(DbMsg::BackupOpen(
+            id,
+            "shop".into(),
+            "archive".into(),
+            String::new(),
+            true,
+        )));
+        app.db.backup.as_ref().unwrap().database.clone()
+    };
+    assert_eq!(open_on(&mut app), "shop");
+    app.db
+        .connections
+        .iter_mut()
+        .find(|c| c.id == id)
+        .unwrap()
+        .dialect = crate::database::protocol::Dialect::Mysql;
+    assert_eq!(open_on(&mut app), "archive");
+    app.db
+        .connections
+        .iter_mut()
+        .find(|c| c.id == id)
+        .unwrap()
+        .dialect = crate::database::protocol::Dialect::Postgres;
+    let _ = app.update(Message::Db(DbMsg::BackupOpen(
+        id,
+        "shop".into(),
+        String::new(),
+        String::new(),
+        true,
+    )));
+    // Dropping first is a choice for a compressed file; a SQL one is run as
+    // it is, and says so.
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::admin::backup(
+            &mut ui,
+            app.db.backup.as_ref().unwrap(),
+        ))
+        .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (sql, dump) = (dir.path().join("b.sql"), dir.path().join("b.dump"));
+    std::fs::write(&sql, "CREATE TABLE t (a int);\n").unwrap();
+    std::fs::write(&dump, b"PGDMP\x01\x0f\x00").unwrap();
+    let _ = app.update(Message::Db(DbMsg::BackupPicked(Some(dump))));
+    assert!(shown(&app).contains(t!("db.restore_clean").as_ref()));
+    let _ = app.update(Message::Db(DbMsg::BackupPicked(Some(sql))));
+    assert!(app.db.backup.as_ref().unwrap().sql_file);
+    assert!(!shown(&app).contains(t!("db.restore_clean").as_ref()));
+    assert!(shown(&app).contains(t!("db.restore_sql_as_is").as_ref()));
 }
 
 #[test]
@@ -1331,6 +1648,9 @@ fn a_reading_query_opens_a_paged_tab_and_one_from_a_table_can_be_edited() {
     assert!(tab.editable());
     assert_eq!(tab.table_ref().table, "items");
     assert!(tab.title.starts_with(&t!("db.result").to_string()));
+    // The first result is the first, whatever tables are open.
+    assert!(app.db_tabs.len() > 1);
+    assert_eq!(tab.title, format!("{} 1", t!("db.result")));
     // A sort by two columns, stacked with Alt.
     app.mod_alt = true;
     let _ = app.update(Message::Db(DbMsg::Sort(path.clone(), 1)));
@@ -1365,6 +1685,7 @@ fn the_console_proposes_tables_then_columns() {
         table: "items".into(),
         name: name.into(),
         kind: kind.into(),
+        key: false,
     };
     app.db
         .columns
@@ -1575,6 +1896,8 @@ fn a_drop_asks_first_then_closes_the_tabs_of_the_table_and_says_when_it_fails() 
     )))));
     assert!(app.db.confirm.is_none());
     assert!(!app.db_tabs.contains_key(&path));
+    let said = t!("db.dropped_table", name = "public.items").to_string();
+    assert!(app.effects.contains(&crate::task::Effect::Say(said, false)));
     let view = Kind::View;
     let _ = app.update(Message::Db(DbMsg::AskDrop(
         conn,
@@ -1611,14 +1934,51 @@ fn deleting_all_the_rows_asks_first_and_keeps_the_tabs_which_read_again() {
         "DELETE FROM \"public\".\"items\""
     );
     let _ = app.update(Message::Db(DbMsg::ConfirmRun));
+    app.effects.clear();
     let _ = app.update(Message::Db(DbMsg::Altered(Box::new(altered(
         AlterKind::Empty,
         conn,
         Ok(()),
     )))));
     assert!(app.db.confirm.is_none());
+    // What was done is said.
+    let said = t!("db.emptied_table", name = "public.items", count = 0).to_string();
+    assert!(app.effects.contains(&crate::task::Effect::Say(said, false)));
     // The table is still there, being read again.
     assert!(app.db_tabs[&path].loading);
+}
+
+#[test]
+fn a_password_asked_for_is_typed_in_at_the_top_of_the_form() {
+    use crate::database::{Auth, Remember};
+    let (mut app, _path) = db_app(true);
+    let id = app.db.connections[0].id;
+    let c = app.db.connections.iter_mut().find(|c| c.id == id).unwrap();
+    c.auth = Auth::UserPassword;
+    c.remember = Remember::UntilRestart;
+    c.password.clear();
+    app.db.passwords.clear();
+    let _ = app.db_ask_password(id);
+    let dialog = app.db.dialog.as_ref().unwrap();
+    assert!(dialog.needs_password);
+    let mut ui = crate::ui::Ui::new(false);
+    let form = serde_json::to_string(&crate::ui::dialog::view(&mut ui, &app.db, dialog)).unwrap();
+    // One field of the password, focused, right after what asks for it.
+    assert_eq!(form.matches(r#""id":"Password""#).count(), 1, "{form}");
+    let asked = form.find(&t!("db.password_needed").to_string()).unwrap();
+    let field = form.find(r#""id":"Password""#).unwrap();
+    let name = form.find(r#""id":"Name""#).unwrap();
+    assert!(asked < field && field < name);
+    assert!(form.contains(r#""focus":true"#));
+    // Enter in it saves.
+    let at = form.find(r#""id":"Password""#).unwrap();
+    let node_end = form[at..].find('}').unwrap() + at;
+    let node_start = form[..at].rfind('{').unwrap();
+    assert!(
+        form[node_start..node_end].contains("submit"),
+        "{}",
+        &form[node_start..node_end]
+    );
 }
 
 #[test]
@@ -1859,7 +2219,8 @@ fn each_window_has_the_picto_and_the_line_of_its_header() {
     assert_eq!(head(&app, crate::ui::DESIGNER).0, "table-2");
     assert_eq!(head(&app, crate::ui::HEALTH).0, "heart-pulse");
     assert_eq!(head(&app, crate::ui::IMPORT).0, "file-input");
-    assert_eq!(head(&app, crate::ui::COPY).0, "copy-plus");
+    // Pictos the editor has: copy-plus and shield-question showed an empty tile.
+    assert_eq!(head(&app, crate::ui::COPY).0, "copy");
     assert_eq!(head(&app, crate::ui::BACKUP).0, "hard-drive-download");
     // A question that removes something has the red picto of a loss.
     let _ = app.update(Message::Db(DbMsg::AskEmpty(
@@ -1895,7 +2256,40 @@ fn every_window_but_the_diagram_is_a_popin_with_a_title_of_its_own() {
         .find(|(w, _, _)| *w == crate::ui::DIALOG)
         .unwrap();
     assert!(dialog.2, "wanted");
-    assert_eq!(dialog.1, t!("db.dialog_edit").to_string());
+    assert_eq!(
+        dialog.1,
+        t!("db.dialog_edit", system = "PostgreSQL").to_string()
+    );
+    // A new one: named by the system picked.
+    let _ = app.update(Message::Db(DbMsg::OpenDialog(None)));
+    let _ = app.update(Message::Db(DbMsg::Choose(
+        crate::database::Choice::Dialect(crate::database::protocol::Dialect::Duckdb),
+    )));
+    let titles = crate::ui::window_titles(&app);
+    let dialog = titles
+        .iter()
+        .find(|(w, _, _)| *w == crate::ui::DIALOG)
+        .unwrap();
+    assert_eq!(dialog.1, t!("db.dialog_new", system = "DuckDB").to_string());
+    assert!(dialog.1.contains("DuckDB"));
+    // Its form speaks of MySQL, not of PostgreSQL: its URL and its driver.
+    let _ = app.update(Message::Db(DbMsg::Choose(
+        crate::database::Choice::Dialect(crate::database::protocol::Dialect::Mysql),
+    )));
+    app.db.set_driver(
+        crate::database::protocol::Dialect::Mysql,
+        crate::database::Driver::Ready,
+    );
+    let mut ui = crate::ui::Ui::new(false);
+    let form = serde_json::to_string(&crate::ui::dialog::view(
+        &mut ui,
+        &app.db,
+        app.db.dialog.as_ref().unwrap(),
+    ))
+    .unwrap();
+    assert!(form.contains("jdbc:mysql://"), "{form}");
+    assert!(!form.contains("jdbc:postgresql"));
+    assert!(form.contains(&t!("db.driver_ready", system = "MySQL / MariaDB").to_string()));
 }
 
 /// Writes what the plugin renders (the tree, the form of a new source and of
@@ -2199,11 +2593,37 @@ fn a_new_table_starts_with_an_id_and_is_made_by_the_designer() {
     let d = app.db.designer.as_ref().unwrap();
     assert!(d.creating);
     assert_eq!(d.schema_to, "sales");
-    // It needs a name first.
+    // It needs a name first: asked at the top of the columns, the keyboard
+    // in it.
     assert!(d.problem().is_some());
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::admin::designer(
+            &mut ui,
+            app.db.designer.as_ref().unwrap(),
+        ))
+        .unwrap()
+    };
+    let json = shown(&app);
+    let name = json
+        .find(r#""id":"new_table_name""#)
+        .expect("the name is asked");
+    assert!(name < json.find(&t!("db.dcol_type").to_string()).unwrap());
+    assert_eq!(json.matches(r#""focus":true"#).count(), 1);
     let _ = app.update(Message::Db(DbMsg::Designer(DesignerMsg::TableName(
         "orders".into(),
     ))));
+    assert_eq!(shown(&app).matches(r#""focus":true"#).count(), 0);
+    // The usual types are the menu of an arrow (a list would be as narrow
+    // as its arrow), each a type.
+    let json = shown(&app);
+    assert!(!json.contains("col_types_"), "{json}");
+    assert!(json.contains(&format!("\"{}\"", t!("db.dcol_types"))));
+    for kind in
+        crate::database::designer::common_types(crate::database::protocol::Dialect::Postgres)
+    {
+        assert!(json.contains(&format!("\"{kind}\"")), "{kind}");
+    }
     let d = app.db.designer.as_ref().unwrap();
     assert_eq!(d.problem(), None);
     assert!(d.statements()[0].starts_with("CREATE TABLE \"sales\".\"orders\""));
@@ -2273,7 +2693,59 @@ fn the_designer_opens_loads_is_edited_and_applied_in_one_transaction() {
         DesignerMsg::Col(1, ColField::Name, "title".into()),
     );
     say(&mut app, DesignerMsg::ColAdd);
+    // The keyboard goes into the name of the column just added, only.
+    let focused = |app: &App| -> usize {
+        let mut ui = crate::ui::Ui::new(false);
+        let node = crate::ui::admin::designer(&mut ui, app.db.designer.as_ref().unwrap());
+        serde_json::to_string(&node)
+            .unwrap()
+            .matches(r#""focus":true"#)
+            .count()
+    };
+    assert_eq!(focused(&app), 1);
+    // The note on the order of the columns names the system of the table.
+    let note = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::admin::designer(
+            &mut ui,
+            app.db.designer.as_ref().unwrap(),
+        ))
+        .unwrap()
+    };
+    let postgres = t!("db.dcol_order_note", system = "PostgreSQL").to_string();
+    assert!(note(&app).contains(&postgres));
+    app.db.designer.as_mut().unwrap().dialect = crate::database::protocol::Dialect::Mysql;
+    assert!(!note(&app).contains(&postgres));
+    assert!(note(&app).contains(t!("db.dcol_added_at_end").as_ref()));
+    // Nor is it all or nothing there.
+    app.db.designer.as_mut().unwrap().tab = DesignerTab::Sql;
+    assert!(note(&app).contains(t!("db.dsql_hint_mysql").as_ref()));
+    // SQLite keeps no comments, nor moves a table to another schema: no
+    // field for them; PostgreSQL has both.
+    app.db.designer.as_mut().unwrap().tab = DesignerTab::General;
+    assert!(note(&app).contains("table_comment"));
+    assert!(note(&app).contains("table_schema"));
+    app.db.designer.as_mut().unwrap().dialect = crate::database::protocol::Dialect::Sqlite;
+    assert!(!note(&app).contains("table_comment"));
+    assert!(!note(&app).contains("col_comment_"));
+    assert!(!note(&app).contains("table_schema"));
+    // A new type: PostgreSQL's USING is offered there only.
+    app.db.designer.as_mut().unwrap().tab = DesignerTab::Columns;
+    app.db.designer.as_mut().unwrap().columns[0].kind = "bigint".into();
+    let using = t!("db.dcol_using").to_string();
+    assert!(!note(&app).contains(&using));
+    app.db.designer.as_mut().unwrap().dialect = crate::database::protocol::Dialect::Postgres;
+    assert!(note(&app).contains(&using));
+    let original = app.db.designer.as_ref().unwrap().columns[0]
+        .original
+        .as_ref()
+        .unwrap()
+        .kind
+        .clone();
+    app.db.designer.as_mut().unwrap().columns[0].kind = original;
+    app.db.designer.as_mut().unwrap().dialect = crate::database::protocol::Dialect::Postgres;
     say(&mut app, DesignerMsg::Col(2, ColField::Name, "note".into()));
+    assert_eq!(focused(&app), 0);
     say(&mut app, DesignerMsg::ColDrop(0, true));
     say(&mut app, DesignerMsg::ColDrop(0, false));
     say(&mut app, DesignerMsg::TableName("things".into()));
@@ -2359,6 +2831,7 @@ fn the_diagram_of_a_schema_opens_and_is_copied_as_mermaid() {
             table: "t".into(),
             name: "id".into(),
             kind: "integer".into(),
+            key: true,
         }],
         foreign_keys: Vec::new(),
     };
@@ -2456,4 +2929,638 @@ fn the_pending_changes_are_counted_in_words_that_agree() {
     let _ = app.update(Message::Db(DbMsg::EditInput(path.clone(), "y".into())));
     let _ = app.update(Message::Db(DbMsg::EditCommit(path.clone())));
     assert!(shown(&app).contains(t!("db.pending", n = 2).as_ref()));
+}
+
+#[test]
+fn the_bar_of_a_table_keeps_its_size_what_waits_has_its_own_line() {
+    use crate::database::DbMsg;
+    let (mut app, path) = db_app(true);
+    // The tab is what is above the grid, then the grid.
+    let tab = |app: &App| -> serde_json::Value {
+        let mut ui = crate::ui::Ui::new(false);
+        let node = crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]);
+        serde_json::to_value(&node).unwrap()
+    };
+    // The lines above the grid, each as its text.
+    let lines = |app: &App| -> Vec<String> {
+        tab(app)["children"][0]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.to_string())
+            .collect()
+    };
+    let commit = format!("\"{}\"", t!("db.commit"));
+    assert!(lines(&app).iter().all(|l| !l.contains(&commit)));
+    assert_eq!(tab(&app)["children"][1]["type"], "grid");
+    let _ = app.update(Message::Db(DbMsg::DeleteRow(path.clone(), 0)));
+    // What waits comes above the grid, which stays second: it keeps where
+    // it was scrolled to.
+    assert_eq!(tab(&app)["children"].as_array().unwrap().len(), 2);
+    assert_eq!(tab(&app)["children"][1]["type"], "grid");
+    let shown = lines(&app);
+    // The bar first, without them; then the line of what waits.
+    assert!(!shown[0].contains(&commit) && !shown[0].contains(t!("db.pending_one").as_ref()));
+    assert!(shown[1].contains(&commit) && shown[1].contains(t!("db.pending_one").as_ref()));
+    // The total, counted, goes in the range.
+    let filter = app.db_tabs[&path].where_clause();
+    app.db_tabs.get_mut(&path).unwrap().total = Some((filter, 1200));
+    let range = t!("db.rows_range_of", from = 1, to = 3, total = 1200).to_string();
+    assert!(lines(&app)[0].contains(&range));
+}
+
+#[test]
+fn the_menu_of_a_cell_is_in_groups_and_the_changes_go_with_their_line() {
+    let menu = |editable: bool| {
+        let (app, path) = db_app(editable);
+        crate::ui::table::menu(&app.db_tabs[&path])
+    };
+    let groups = |items: &[ardoise_plugin::ui::MenuItem]| {
+        items
+            .split(|m| m.separator)
+            .map(|g| g.iter().map(|m| m.action.clone()).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let all = menu(true);
+    let found = groups(&all);
+    assert_eq!(found.len(), 5);
+    assert_eq!(found[0], ["menu:view", "menu:form", "menu:links"]);
+    assert_eq!(found[1][0], "menu:copy");
+    assert_eq!(found[2], ["menu:filter", "menu:hide"]);
+    assert_eq!(found[4], ["menu:add", "menu:revert", "menu:delete"]);
+    // Deleting a row is red, and last.
+    assert!(all.last().unwrap().danger);
+    assert_eq!(all.iter().filter(|m| m.danger).count(), 1);
+    // A table that cannot be changed: three groups, no line left behind.
+    let read = menu(false);
+    assert_eq!(groups(&read).len(), 3);
+    assert!(!read.last().unwrap().separator);
+    assert!(!read.iter().any(|m| m.action == "menu:edit"));
+    // The same 18 entries as before, in their new places.
+    assert_eq!(all.iter().filter(|m| !m.separator).count(), 18);
+}
+
+#[test]
+fn the_tables_of_the_tabs_come_back_in_their_tabs_at_the_next_run() {
+    use crate::database::{Dialog, Field};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tabs.json");
+    let open = |app: &mut App, table: &str| {
+        let id = app.db.connections[0].id;
+        let _ = app.update(Message::Db(DbMsg::OpenTable(
+            id,
+            "shop".into(),
+            "public".into(),
+            table.into(),
+        )));
+        app.tab_ids[app.current_file.as_ref().unwrap()].clone()
+    };
+    let mut first = app();
+    let mut form = Dialog::new();
+    form.set(Field::User, "dev".into());
+    first.db.apply(&form).unwrap();
+    first.keep_tabs_in(file.clone());
+    assert_eq!(open(&mut first, "items"), "table-1");
+    assert_eq!(open(&mut first, "orders"), "table-2");
+    // An id is never given twice: closing table-1, the next is table-3
+    // (it was table-2 again, the tab of another table).
+    let items = first.path_of("table-1").unwrap();
+    let _ = first.close_path(items);
+    assert_eq!(open(&mut first, "products"), "table-3");
+
+    // The next run: the editor brings back table-2 and table-3.
+    let mut next = app();
+    next.db.connections = first.db.connections.clone();
+    next.keep_tabs_in(file.clone());
+    assert!(next.kept_table("table-2") && next.kept_table("table-3"));
+    // The closed one is not kept.
+    assert!(!next.kept_table("table-1"));
+    let said = |task: crate::task::Task<Message>| {
+        let (mut effects, mut futures) = (Vec::new(), Vec::new());
+        task.split(&mut effects, &mut futures);
+        effects
+    };
+    let task = next.update(Message::Db(DbMsg::RestoreTab("table-2".into())));
+    // Its table, in its own tab.
+    let path = next.path_of("table-2").expect("opened in its tab");
+    assert_eq!(next.db_tabs[&path].table, "orders");
+    assert!(said(task).iter().any(|e| matches!(e,
+        crate::task::Effect::OpenTab(id, title) if id == "table-2" && title == "orders")));
+    assert!(!next.kept_table("table-2"));
+    // A new table does not take an id of the last run.
+    assert_eq!(open(&mut next, "customers"), "table-4");
+
+    // Its data source removed: the tab closes, and is forgotten.
+    next.db.connections.clear();
+    let task = next.update(Message::Db(DbMsg::RestoreTab("table-3".into())));
+    assert!(said(task).contains(&crate::task::Effect::CloseTab("table-3".into())));
+    assert!(!next.kept_table("table-3"));
+    // What is left kept on disk: the tables open now.
+    assert!(crate::app::KeptTabs::read(&file)
+        .tabs
+        .values()
+        .all(|t| ["orders", "customers"].contains(&t.table.as_str())));
+}
+
+#[test]
+fn a_primary_key_is_offered_only_to_a_table_without_one() {
+    use crate::database::designer::{Designer, DesignerTab};
+    use crate::database::protocol::ConstraintKind;
+    let shown = |d: &Designer| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::admin::designer(&mut ui, d)).unwrap()
+    };
+    let add = t!("db.dcon_add_primary").to_string();
+    // A new table starts with its key on `id`.
+    let mut d = Designer::for_new_table(1, "shop".into(), "public".into());
+    d.tab = DesignerTab::Constraints;
+    assert!(!shown(&d).contains(&add));
+    assert!(shown(&d).contains(t!("db.dcon_add_unique").as_ref()));
+    // Its key dropped: one can be added again.
+    for c in d.constraints.iter_mut() {
+        if c.kind == ConstraintKind::Primary {
+            c.dropped = true;
+        }
+    }
+    assert!(shown(&d).contains(&add));
+}
+
+#[test]
+fn the_drop_of_an_object_of_the_tree_is_written_in_the_console_of_its_source() {
+    use crate::database::{Dialog, Field};
+    let mut app = app();
+    for user in ["a", "b"] {
+        let mut form = Dialog::new();
+        form.set(Field::User, user.into());
+        app.db.apply(&form).unwrap();
+    }
+    let second = app.db.connections[1].id;
+    app.effects.clear();
+    let sql = "DROP SEQUENCE public.invoice_number;".to_string();
+    let _ = app.update(Message::Db(DbMsg::ObjectToConsole(
+        second,
+        "shop".into(),
+        sql.clone(),
+    )));
+    // On the source of the object, in its database; written, not run.
+    assert_eq!(app.db.console.connection, Some(second));
+    assert_eq!(app.db.console.database, "shop");
+    assert!(app.db.console.editor.text().contains(&sql));
+    assert!(!app.db.console.running);
+    assert!(console_shown(&app));
+}
+
+#[test]
+fn the_numbers_of_the_rows_go_on_from_the_pages_before() {
+    let (mut app, path) = db_app(true);
+    let first_row = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        let node = crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]);
+        let json = serde_json::to_value(&node).unwrap();
+        fn find(v: &serde_json::Value) -> Option<serde_json::Value> {
+            if v.get("type").and_then(|t| t.as_str()) == Some("grid") {
+                return Some(v.get("first_row").cloned().unwrap_or(0.into()));
+            }
+            match v {
+                serde_json::Value::Array(a) => a.iter().find_map(find),
+                serde_json::Value::Object(o) => o.values().find_map(find),
+                _ => None,
+            }
+        }
+        find(&json).expect("a grid")
+    };
+    assert_eq!(first_row(&app), 0);
+    // The second page of 500: its first row is the 501st.
+    app.db_tabs
+        .get_mut(&path)
+        .unwrap()
+        .page
+        .as_mut()
+        .unwrap()
+        .offset = 500;
+    assert_eq!(first_row(&app), 500);
+}
+
+#[test]
+fn the_numbers_of_the_tables_arriving_do_not_take_the_roles_for_read() {
+    use crate::database::{AnswerFor, Done, HealthTab};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    let _ = app.update(Message::Db(DbMsg::OpenHealth(id, String::new())));
+    let _ = app.update(Message::Db(DbMsg::HealthTab(HealthTab::Roles)));
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        let view = app.db.health.as_ref().unwrap();
+        serde_json::to_string(&crate::ui::admin::health(&mut ui, view)).unwrap()
+    };
+    let loading = t!("db.loading").to_string();
+    assert!(shown(&app).contains(&loading));
+    // The numbers of the tables come first: the roles are still on their way.
+    let _ = app.update(Message::Db(DbMsg::Answer(
+        AnswerFor::Health(id, String::new()),
+        Box::new(DbMsg::HealthLoaded(Done::ok(Default::default()))),
+    )));
+    assert!(shown(&app).contains(&loading), "the roles still say so");
+    // The roles come: the tables, read again, are not taken for read.
+    let _ = app.update(Message::Db(DbMsg::HealthRefresh));
+    let _ = app.update(Message::Db(DbMsg::Answer(
+        AnswerFor::Health(id, String::new()),
+        Box::new(DbMsg::RolesLoaded(Done::ok(Vec::new()))),
+    )));
+    assert!(app.db.health.as_ref().unwrap().loading);
+    assert!(!shown(&app).contains(&loading));
+}
+
+#[test]
+fn a_table_writes_its_query_its_insert_and_its_update_in_the_console() {
+    use crate::database::protocol::{ColumnDef, ConstraintDef, ConstraintKind, Structure};
+    use crate::database::{Done, SqlTemplate};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    let console = |app: &App| app.db.console.editor.text();
+    let ask = |which| {
+        Message::Db(DbMsg::TableSql(
+            id,
+            "shop".into(),
+            "public".into(),
+            "items".into(),
+            which,
+        ))
+    };
+    app.db.console.editor = crate::text_editor::Content::new();
+    let _ = app.update(ask(SqlTemplate::Select));
+    assert!(console(&app).contains("SELECT *\nFROM public.items\nLIMIT 100;"));
+    assert_eq!(app.db.console.connection, Some(id));
+    // An INSERT needs the columns: they are read first.
+    let key = (
+        id,
+        "shop".to_string(),
+        "public".to_string(),
+        "items".to_string(),
+    );
+    app.db.structures.remove(&key);
+    let _ = app.update(ask(SqlTemplate::Insert));
+    assert!(
+        !console(&app).contains("INSERT"),
+        "not before the columns are read"
+    );
+    let column = |name: &str| ColumnDef {
+        name: name.into(),
+        kind: "text".into(),
+        nullable: true,
+        default: None,
+        identity: String::new(),
+        generated: false,
+        comment: String::new(),
+    };
+    let structure = Structure {
+        columns: vec![column("id"), column("label")],
+        constraints: vec![ConstraintDef {
+            name: "items_pkey".into(),
+            kind: ConstraintKind::Primary,
+            definition: "PRIMARY KEY (id)".into(),
+        }],
+        indexes: Vec::new(),
+        comment: String::new(),
+        referenced_by: Vec::new(),
+        extra: Default::default(),
+    };
+    let _ = app.update(Message::Db(DbMsg::TableSqlRead(
+        key.clone(),
+        SqlTemplate::Insert,
+        Done::ok(structure),
+    )));
+    assert!(console(&app).contains("INSERT INTO public.items (id, label)\nVALUES (:id, :label);"));
+    // Known now: the UPDATE is written at once.
+    let _ = app.update(ask(SqlTemplate::Update));
+    assert!(console(&app).contains("UPDATE public.items\nSET label = :label\nWHERE id = :id;"));
+    // Its name, as typed in its SQL.
+    let task = app.update(Message::Db(DbMsg::CopyName(
+        id,
+        "public".into(),
+        "Order".into(),
+    )));
+    let (mut effects, mut futures) = (Vec::new(), Vec::new());
+    task.split(&mut effects, &mut futures);
+    assert_eq!(
+        effects,
+        vec![crate::task::Effect::Copy("public.\"Order\"".into())]
+    );
+}
+
+#[test]
+fn a_plan_is_asked_in_json_and_shown_as_a_tree_in_its_tab() {
+    use crate::database::{Done, QueryResult, Ran};
+    let (mut app, _) = db_app(true);
+    let conn = app.db.connections[0].id;
+    let _ = app.update(Message::Db(DbMsg::ConsoleConnection(conn)));
+    app.db.console.editor = crate::text_editor::Content::with_text("SELECT * FROM items");
+    let _ = app.update(Message::Db(DbMsg::Explain(true)));
+    assert_eq!(
+        app.db.console.running_sql,
+        vec!["EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM items".to_string()]
+    );
+    let json = r#"[{"Plan": {"Node Type": "Seq Scan", "Relation Name": "items",
+        "Alias": "items", "Total Cost": 2.0, "Plan Rows": 3, "Actual Total Time": 0.1,
+        "Actual Rows": 3, "Actual Loops": 1}, "Planning Time": 0.1, "Execution Time": 0.2}]"#;
+    let tabs = app.db_tabs.len();
+    let task = app.update(Message::Db(DbMsg::Ran(
+        conn,
+        Done::ok(Ran {
+            results: vec![QueryResult {
+                sql: app.db.console.running_sql[0].clone(),
+                ms: 1,
+                has_rows: true,
+                columns: vec!["QUERY PLAN".into()],
+                rows: vec![vec![Some(json.into())]],
+                affected: 0,
+                truncated: false,
+                deferred: false,
+            }],
+            failed: None,
+            position: None,
+            in_transaction: false,
+        }),
+    )));
+    // Not a tab of rows: a tab of its own, the plan as a tree.
+    assert_eq!(app.db_tabs.len(), tabs);
+    let (mut effects, mut futures) = (Vec::new(), Vec::new());
+    task.split(&mut effects, &mut futures);
+    assert!(effects.iter().any(|e| matches!(e,
+        crate::task::Effect::OpenTab(id, title) if id == crate::ui::PLAN && *title == t!("db.plan_measured_title"))));
+    let plan = app.plan.as_ref().unwrap();
+    assert_eq!(plan.plans[0].nodes[0].label, "Seq Scan on items");
+    // A step folded, then unfolded.
+    let _ = app.update(Message::Db(DbMsg::PlanToggle("0/0".into())));
+    assert!(app.plan.as_ref().unwrap().folded.contains("0/0"));
+    let _ = app.update(Message::Db(DbMsg::PlanToggle("0/0".into())));
+    assert!(app.plan.as_ref().unwrap().folded.is_empty());
+    // Its window closed: the plan goes.
+    assert!(app.close_window(crate::app::Window::Plan));
+    assert!(app.plan.is_none());
+}
+
+#[test]
+fn the_database_and_schema_of_a_copy_are_picked_from_the_tree_of_its_source() {
+    use crate::database::protocol::{Database, Schema};
+    use crate::database::{CopyField, Done, Tree};
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    let _ = app.update(Message::Db(DbMsg::CopyOpen(
+        id,
+        "shop".into(),
+        "main".into(),
+        "items".into(),
+    )));
+    let schema = |name: &str| Schema {
+        name: name.into(),
+        ..serde_json::from_value(serde_json::json!({"name": "", "tables": []})).unwrap()
+    };
+    let databases = vec![
+        Database {
+            name: "shop".into(),
+            current: true,
+            schemas: vec![schema("public"), schema("sales")],
+        },
+        Database {
+            name: "stock".into(),
+            current: false,
+            schemas: vec![schema("inventory")],
+        },
+    ];
+    // Into its own source: another name is offered.
+    assert_eq!(app.db.copy_table.as_ref().unwrap().name, "items_copy");
+    // The source picked: its tree is read, then its schema is one of its
+    // own (`main` is not).
+    app.db.trees.remove(&id);
+    let _ = app.update(Message::Db(DbMsg::CopyDest(id)));
+    assert_eq!(app.db.copy_table.as_ref().unwrap().schema, "main");
+    let _ = app.update(Message::Db(DbMsg::TreeLoaded(id, Done::ok(databases))));
+    let copy = app.db.copy_table.as_ref().unwrap();
+    assert_eq!(
+        (copy.database.as_str(), copy.schema.as_str()),
+        ("", "public")
+    );
+    // Another database: a schema of it.
+    let _ = app.update(Message::Db(DbMsg::CopyField(
+        CopyField::Database,
+        "stock".into(),
+    )));
+    assert_eq!(app.db.copy_table.as_ref().unwrap().schema, "inventory");
+    // The window shows lists, not fields.
+    let mut ui = crate::ui::Ui::new(true);
+    let node = crate::ui::admin::copy(&mut ui, &app.db, app.db.copy_table.as_ref().unwrap());
+    let shown = serde_json::to_string(&node).unwrap();
+    assert!(shown.contains("copy_database") && shown.contains("\"inventory\""));
+    // One database only: no list of databases.
+    if let Some(Tree::Loaded(databases)) = app.db.trees.get_mut(&id) {
+        databases.truncate(1);
+    }
+    let _ = app.update(Message::Db(DbMsg::CopyField(
+        CopyField::Database,
+        String::new(),
+    )));
+    let node = crate::ui::admin::copy(&mut ui, &app.db, app.db.copy_table.as_ref().unwrap());
+    let shown = serde_json::to_string(&node).unwrap();
+    assert!(!shown.contains("copy_database") && shown.contains("copy_schema"));
+    assert!(!shown.contains("copy_Schema"));
+    assert!(matches!(app.db.trees.get(&id), Some(Tree::Loaded(_))));
+    // A table of that name is there already: said, and the copy waits.
+    if let Some(Tree::Loaded(databases)) = app.db.trees.get_mut(&id) {
+        databases[0].schemas[0]
+            .tables
+            .push(crate::database::protocol::Table {
+                name: "items".into(),
+                kind: crate::database::protocol::Kind::Table,
+            });
+    }
+    let _ = app.update(Message::Db(DbMsg::CopyField(
+        CopyField::Schema,
+        "public".into(),
+    )));
+    let _ = app.update(Message::Db(DbMsg::CopyField(
+        CopyField::Name,
+        "items".into(),
+    )));
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(true);
+        serde_json::to_string(&crate::ui::admin::copy(
+            &mut ui,
+            &app.db,
+            app.db.copy_table.as_ref().unwrap(),
+        ))
+        .unwrap()
+    };
+    let said = t!("db.copy_exists", name = "items").to_string();
+    assert!(shown(&app).contains(&said));
+    assert!(shown(&app).contains(r#""action":"none""#));
+    let _ = app.update(Message::Db(DbMsg::CopyField(
+        CopyField::Name,
+        "items_copy".into(),
+    )));
+    assert!(!shown(&app).contains(&said));
+}
+
+#[test]
+fn the_console_reads_the_tables_of_its_source_for_the_completion() {
+    use crate::database::Tree;
+    let (mut app, _) = db_app(true);
+    let id = app.db.connections[0].id;
+    // Never opened in the tree: its tables are read once the console uses it.
+    app.db.trees.remove(&id);
+    let _ = app.update(Message::Db(DbMsg::ConsoleConnection(id)));
+    assert!(matches!(app.db.trees.get(&id), Some(Tree::Loading)));
+    // Read already: not again.
+    app.db.trees.insert(id, Tree::Loaded(Vec::new()));
+    assert!(matches!(app.db_console_catalog(), crate::task::Task::None));
+}
+
+#[test]
+fn a_table_of_the_name_of_one_open_elsewhere_says_where_it_is_from() {
+    use crate::database::{DbMsg, Dialog, Field};
+    let (mut app, first) = db_app(true);
+    assert_eq!(app.db_tabs[&first].title, "");
+    let mut form = Dialog::new();
+    form.set(Field::Name, "Other".into());
+    form.set(Field::User, "dev".into());
+    let other = app.db.apply(&form).unwrap();
+    let open = |app: &mut App, conn: u64, schema: &str| {
+        let _ = app.update(Message::Db(DbMsg::OpenTable(
+            conn,
+            "shop".into(),
+            schema.into(),
+            "items".into(),
+        )));
+        app.current_file.clone().unwrap()
+    };
+    let elsewhere = open(&mut app, other, "public");
+    assert_eq!(app.db_tabs[&elsewhere].title, "items · Other");
+    let id = app.db_tabs[&first].conn;
+    let schema = open(&mut app, id, "sales");
+    // On the same source, its schema tells it apart.
+    assert_eq!(app.db_tabs[&schema].title, "sales.items");
+    // The same table again: its tab, not a new one.
+    assert_eq!(open(&mut app, id, "public"), first);
+}
+
+#[test]
+fn the_date_picker_is_offered_on_the_cells_of_dates_only() {
+    let (app, path) = db_app(true);
+    let mut ui = crate::ui::Ui::new(false);
+    let node = crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]);
+    let json = serde_json::to_string(&node).unwrap();
+    // id and label leave it out, due (a date) keeps it; id, that cannot
+    // be NULL, leaves out NULL too.
+    assert_eq!(
+        json.matches(r#""menu_off":["menu:pick"]"#).count(),
+        1,
+        "{json}"
+    );
+    assert_eq!(
+        json.matches(r#""menu_off":["menu:pick","menu:null"]"#)
+            .count(),
+        1,
+        "{json}"
+    );
+}
+
+#[test]
+fn under_an_error_no_rows_are_said_and_the_column_filters_stay() {
+    use crate::database::DbMsg;
+    let (mut app, path) = db_app(true);
+    let _ = app.update(Message::Db(DbMsg::ToggleColumnFilters(path.clone())));
+    let tab = app.db_tabs.get_mut(&path).unwrap();
+    tab.error = Some("invalid input syntax for type date".into());
+    let mut ui = crate::ui::Ui::new(false);
+    let node = crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]);
+    let json = serde_json::to_value(&node).unwrap().to_string();
+    // The grid stays for its filters, without the rows of the last read.
+    assert!(
+        json.contains("\"grid\"") || json.contains("\"columns\""),
+        "{json}"
+    );
+    assert!(!json.contains("row 1"), "{json}");
+    assert!(!json.contains(&t!("db.rows_range", from = 1, to = 3).to_string()));
+}
+
+#[test]
+fn an_export_that_went_well_is_not_said_as_an_error() {
+    use crate::database::{DbMsg, Done};
+    let (mut app, path) = db_app(true);
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_value(crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]))
+            .unwrap()
+            .to_string()
+    };
+    let _ = app.update(Message::Db(DbMsg::Exported(
+        path.clone(),
+        Some(Done::ok("/tmp/t.csv".to_string())),
+    )));
+    let said = t!("db.exported", path = "/tmp/t.csv").to_string();
+    let json = shown(&app);
+    assert!(json.contains(&said));
+    assert!(json.contains(r#""tone":"good""#), "{json}");
+    assert!(app.db_tabs[&path].notice.is_none());
+    // A failure is an error.
+    let _ = app.update(Message::Db(DbMsg::Exported(
+        path.clone(),
+        Some(Done::failed("disk full".to_string())),
+    )));
+    assert_eq!(app.db_tabs[&path].notice.as_deref(), Some("disk full"));
+    assert!(app.db_tabs[&path].done.is_none());
+    let _ = app.update(Message::Db(DbMsg::DismissNotice(path.clone())));
+    assert!(!shown(&app).contains("disk full"));
+}
+
+#[test]
+fn a_log_that_shows_nothing_says_why() {
+    use crate::database::console::ConsoleTab;
+    use crate::database::{DbMsg, Executed};
+    let mut app = app();
+    app.db.console.log.clear();
+    // Only the app's own queries, hidden.
+    app.db.console.push(
+        "shop",
+        &[Executed {
+            sql: "SELECT nspname FROM pg_namespace".into(),
+            ms: 1,
+            rows: Some(3),
+            error: None,
+            internal: true,
+        }],
+    );
+    app.db.console.open = true;
+    app.db.console.tab = ConsoleTab::Log;
+    let shown = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::console::view(&mut ui, app)).unwrap()
+    };
+    assert!(shown(&app).contains(t!("db.log_empty").as_ref()));
+    // A search that finds nothing says so.
+    let _ = app.update(Message::Db(DbMsg::ShowInternal(true)));
+    let _ = app.update(Message::Db(DbMsg::LogFilter("zzz".into())));
+    assert!(shown(&app).contains(t!("db.log_no_match").as_ref()));
+}
+
+#[test]
+fn a_small_window_with_one_field_is_typed_in_at_once() {
+    use crate::database::DbMsg;
+    let (mut app, _path) = db_app(true);
+    let conn = app.db.connections[0].id;
+    let focused = |app: &App| {
+        let mut ui = crate::ui::Ui::new(false);
+        serde_json::to_string(&crate::ui::admin::small(&mut ui, &app.db))
+            .unwrap()
+            .contains(r#""focus":true"#)
+    };
+    let _ = app.update(Message::Db(DbMsg::NewSchema(conn, "shop".into())));
+    assert!(focused(&app));
+    app.db.new_schema = None;
+    let _ = app.update(Message::Db(DbMsg::SearchAllOpen(
+        conn,
+        "shop".into(),
+        String::new(),
+    )));
+    assert!(focused(&app));
 }

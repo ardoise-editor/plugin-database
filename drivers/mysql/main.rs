@@ -44,7 +44,25 @@ struct Session {
     current: String,
     /// A transaction is open (the driver's own, or one the user began).
     in_tx: bool,
+    /// The server is MariaDB: read once, when a plan is asked.
+    mariadb: Option<bool>,
     _tunnel: Option<tunnel::Tunnel>,
+}
+
+/// A plan asked as MySQL writes it (a tree in text, `EXPLAIN ANALYZE`), as
+/// MariaDB knows it: in JSON.
+fn plan_for_mariadb(sql: &str) -> Option<String> {
+    let trimmed = sql.trim_start();
+    for (asked, said) in [
+        ("EXPLAIN FORMAT=TREE ", "EXPLAIN FORMAT=JSON "),
+        ("EXPLAIN ANALYZE ", "ANALYZE FORMAT=JSON "),
+    ] {
+        let head = trimmed.get(..asked.len())?;
+        if head.eq_ignore_ascii_case(asked) {
+            return Some(format!("{said}{}", &trimmed[asked.len()..]));
+        }
+    }
+    None
 }
 
 /// Whether a transaction is open once `sql` has run: the client cannot read
@@ -197,6 +215,7 @@ impl Session {
             server: target.host.trim().to_string(),
             current: target.database.trim().to_string(),
             in_tx: false,
+            mariadb: None,
             _tunnel: tunnel,
         })
     }
@@ -466,7 +485,15 @@ impl Engine for Session {
 
     fn fetch(&mut self, sql: &str, limit: usize) -> Result<(Vec<String>, Vec<Row>, bool), String> {
         let mut data = Vec::new();
-        let (names, more) = self.rows_of(sql, Some(limit), |_, _, row| {
+        let plan = plan_for_mariadb(sql);
+        if plan.is_some() && self.mariadb.is_none() {
+            self.mariadb = Some(self.version()?.starts_with("MariaDB"));
+        }
+        let sql = match plan {
+            Some(plan) if self.mariadb == Some(true) => plan,
+            _ => sql.to_string(),
+        };
+        let (names, more) = self.rows_of(&sql, Some(limit), |_, _, row| {
             data.push(row);
             Ok(())
         })?;
@@ -747,6 +774,32 @@ impl Engine for Session {
                 });
             }
         }
+        // Its checks: MariaDB says the table of each, MySQL names them in the
+        // constraints of the tables; a server older than checks has none.
+        let checks = self
+            .internal(&format!(
+                "SELECT constraint_name, check_clause FROM information_schema.check_constraints \
+                 WHERE constraint_schema = {s} AND table_name = {t} ORDER BY constraint_name"
+            ))
+            .or_else(|_| {
+                self.internal(&format!(
+                    "SELECT c.constraint_name, c.check_clause \
+                     FROM information_schema.check_constraints c \
+                     JOIN information_schema.table_constraints k \
+                       ON k.constraint_schema = c.constraint_schema \
+                      AND k.constraint_name = c.constraint_name \
+                     WHERE k.table_schema = {s} AND k.table_name = {t} \
+                       AND k.constraint_type = 'CHECK' ORDER BY c.constraint_name"
+                ))
+            })
+            .unwrap_or_default();
+        for r in &checks {
+            constraints.push(ConstraintDef {
+                name: cell(r, 0),
+                kind: ConstraintKind::Check,
+                definition: format!("CHECK ({})", cell(r, 1)),
+            });
+        }
         let mut foreign = |condition: String| -> Result<Vec<Row>, String> {
             self.internal(&format!(
                 "SELECT k.constraint_name, k.table_schema, k.table_name, k.column_name, \
@@ -815,13 +868,35 @@ impl Engine for Session {
             .first()
             .map(|r| cell(r, 0))
             .unwrap_or_default();
+        // Its triggers, written whole (the server keeps only their body).
+        let triggers: Vec<String> = self
+            .internal(&format!(
+                "SELECT trigger_name, action_timing, event_manipulation, action_statement \
+                 FROM information_schema.triggers \
+                 WHERE event_object_schema = {s} AND event_object_table = {t} \
+                 ORDER BY action_timing, event_manipulation, action_order"
+            ))?
+            .iter()
+            .map(|r| {
+                format!(
+                    "CREATE TRIGGER {} {} {} ON {name} FOR EACH ROW {}",
+                    quote(&cell(r, 0)),
+                    cell(r, 1),
+                    cell(r, 2),
+                    cell(r, 3)
+                )
+            })
+            .collect();
         Ok(Structure {
             columns,
             constraints,
             indexes,
             comment,
             referenced_by,
-            extra: Box::default(),
+            extra: Box::new(protocol::TableExtra {
+                triggers,
+                ..Default::default()
+            }),
         })
     }
 
@@ -859,7 +934,7 @@ impl Engine for Session {
         };
         let columns = self
             .internal(&format!(
-                "SELECT table_schema, table_name, column_name, column_type \
+                "SELECT table_schema, table_name, column_name, column_type, column_key \
                  FROM information_schema.columns WHERE {filter} \
                  ORDER BY table_schema, table_name, ordinal_position LIMIT {}",
                 protocol::MAX_COMPLETION_COLUMNS
@@ -870,6 +945,7 @@ impl Engine for Session {
                 table: cell(r, 1),
                 name: cell(r, 2),
                 kind: cell(r, 3),
+                key: cell(r, 4) == "PRI",
             })
             .collect();
         let rows = self.internal(&format!(
@@ -906,6 +982,20 @@ impl Engine for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_asked_as_mysql_writes_it_is_asked_to_mariadb_in_json() {
+        assert_eq!(
+            plan_for_mariadb("EXPLAIN FORMAT=TREE SELECT 1").as_deref(),
+            Some("EXPLAIN FORMAT=JSON SELECT 1")
+        );
+        assert_eq!(
+            plan_for_mariadb("explain analyze SELECT 1").as_deref(),
+            Some("ANALYZE FORMAT=JSON SELECT 1")
+        );
+        assert_eq!(plan_for_mariadb("SELECT 'é'"), None);
+        assert_eq!(plan_for_mariadb("EXPLAIN SELECT 1"), None);
+    }
     use serde_json::{json, Value as Json};
 
     #[test]
@@ -981,7 +1071,7 @@ mod tests {
         call(json!({"op": "query", "statements": [
             "DROP TABLE IF EXISTS se_items", "DROP TABLE IF EXISTS se_people",
             "CREATE TABLE se_people (id INT PRIMARY KEY AUTO_INCREMENT, name VARCHAR(40) NOT NULL, note TEXT)",
-            "CREATE TABLE se_items (id INT PRIMARY KEY, person_id INT, qty DECIMAL(8,2), CONSTRAINT fk_person FOREIGN KEY (person_id) REFERENCES se_people (id))",
+            "CREATE TABLE se_items (id INT PRIMARY KEY, person_id INT, qty DECIMAL(8,2), CONSTRAINT qty_positive CHECK (qty >= 0), CONSTRAINT fk_person FOREIGN KEY (person_id) REFERENCES se_people (id))",
             "CREATE INDEX se_items_person ON se_items (person_id)",
             "INSERT INTO se_people (name, note) VALUES ('Ann', NULL), ('Bob', ''), ('C\\'d', 'x')",
             "INSERT INTO se_items VALUES (1, 1, 2.50)",
@@ -1032,6 +1122,14 @@ mod tests {
             .constraints
             .iter()
             .any(|c| c.kind == ConstraintKind::Foreign && c.name == "fk_person"));
+        // Its check, as the server writes it.
+        let check = structure
+            .constraints
+            .iter()
+            .find(|c| c.kind == ConstraintKind::Check)
+            .unwrap();
+        assert_eq!(check.name, "qty_positive");
+        assert!(check.definition.contains("qty") && check.definition.contains(">= 0"));
         assert!(structure
             .indexes
             .iter()
@@ -1046,6 +1144,11 @@ mod tests {
         assert!(keys
             .iter()
             .any(|k| k.table == "se_items" && k.ref_table == "se_people"));
+        let columns: Vec<TableColumn> = serde_json::from_value(catalog["columns"].clone()).unwrap();
+        assert!(columns
+            .iter()
+            .filter(|c| c.table == "se_people")
+            .all(|c| c.key == (c.name == "id")));
         let d = call(json!({"op": "definition", "schema": db, "table": "se_people"})).unwrap();
         assert!(d["definition"]
             .as_str()
@@ -1084,6 +1187,23 @@ mod tests {
         let csv = std::fs::read_to_string(&out).unwrap();
         assert!(csv.starts_with("id,name,note\n"));
         let _ = std::fs::remove_file(out);
+        // A backup of a table, restored into another database of the
+        // server: it goes there, not into the database of the connection.
+        let sql = std::env::temp_dir().join(format!("se-mysql-{}.sql", std::process::id()));
+        call(json!({"op": "dump", "schema": db, "table": "se_people",
+            "path": sql.to_string_lossy(), "tool": {"format": "plain"}}))
+        .unwrap();
+        call(json!({"op": "query", "statements": ["DROP DATABASE IF EXISTS se_restored", "CREATE DATABASE se_restored"]}))
+            .unwrap();
+        call(json!({"op": "restore", "database": "se_restored", "path": sql.to_string_lossy()}))
+            .unwrap();
+        let restored = call(
+            json!({"op": "rows", "limit": 10, "sql": "SELECT COUNT(*) FROM se_restored.se_people"}),
+        )
+        .unwrap();
+        assert_eq!(restored["rows"][0][0], "3", "{restored}");
+        call(json!({"op": "query", "statements": ["DROP DATABASE se_restored"]})).unwrap();
+        let _ = std::fs::remove_file(sql);
         // The monitor lists the other sessions of the server.
         assert!(call(json!({"op": "sessions"})).unwrap()["sessions"].is_array());
         // The health of the database: its tables, and what is known of

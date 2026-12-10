@@ -102,6 +102,74 @@ thread_local! {
     /// while the session is; anything that may change a table empties it.
     static SOURCES: RefCell<std::collections::HashMap<String, SourceInfo>> =
         RefCell::new(std::collections::HashMap::new());
+    /// The names the server gives the built-in types (`integer` for int4),
+    /// the same in every database: asked once.
+    static TYPE_NAMES: RefCell<std::collections::HashMap<u32, String>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// The first oid of what a database makes (its own types): below, the types
+/// of PostgreSQL itself.
+const FIRST_USER_OID: u32 = 16384;
+
+/// The names of types as a table shows them (`integer`, `boolean`,
+/// `character varying`), not the internal ones (`int4`, `bool`, `varchar`):
+/// the server says them, once for each built-in type. A type of the
+/// database keeps its own name.
+fn type_names(client: &mut Client, types: &[postgres::types::Type]) -> Vec<String> {
+    let missing: Vec<i64> = TYPE_NAMES.with(|known| {
+        let known = known.borrow();
+        let mut missing: Vec<i64> = types
+            .iter()
+            .filter(|t| t.oid() < FIRST_USER_OID && !known.contains_key(&t.oid()))
+            .map(|t| i64::from(t.oid()))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        missing
+    });
+    if !missing.is_empty() {
+        let started = Instant::now();
+        let sql = "SELECT o, format_type(o::oid, NULL) FROM unnest($1::int8[]) AS o";
+        match client.query(sql, &[&missing]) {
+            Ok(rows) => {
+                record_internal(sql, started, Some(rows.len() as u64), None);
+                TYPE_NAMES.with(|known| {
+                    let mut known = known.borrow_mut();
+                    for row in rows {
+                        let oid: i64 = row.get(0);
+                        let name: Option<String> = row.get(1);
+                        if let (Ok(oid), Some(name)) = (u32::try_from(oid), name) {
+                            known.insert(oid, name);
+                        }
+                    }
+                });
+            }
+            Err(e) => record_internal(sql, started, None, Some(clean(e))),
+        }
+    }
+    TYPE_NAMES.with(|known| {
+        let known = known.borrow();
+        types
+            .iter()
+            .map(|t| {
+                known
+                    .get(&t.oid())
+                    .cloned()
+                    .unwrap_or_else(|| t.name().to_string())
+            })
+            .collect()
+    })
+}
+
+/// A value as the text a table shows: `true` and `false` for a boolean,
+/// which the server writes `t` and `f` in the text of a query.
+fn shown_value(text: &str, kind: &postgres::types::Type) -> String {
+    match (kind, text) {
+        (&postgres::types::Type::BOOL, "t") => "true".to_string(),
+        (&postgres::types::Type::BOOL, "f") => "false".to_string(),
+        _ => text.to_string(),
+    }
 }
 
 type SourceInfo = (Vec<String>, bool, Option<protocol::Source>);
@@ -1048,7 +1116,17 @@ fn bare_type(kind: &str) -> String {
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Without its length, `character` is `character(1)` and `bit` is
+    // `bit(1)`: a cast to them would cut the value. Their types of any
+    // length take the value whole.
+    let (base, arrays) = out.split_at(out.find('[').unwrap_or(out.len()));
+    let base = match base.trim_end() {
+        "character" | "char" | "bpchar" => "bpchar",
+        "bit" => "bit varying",
+        other => other,
+    };
+    format!("{base}{arrays}")
 }
 
 fn quote(name: &str) -> String {
@@ -1292,12 +1370,19 @@ fn result_rows(client: &mut Client, request: &Request) -> Result<Value, String> 
     let limit = request.limit.max(1);
     // What the query is made of, without running it.
     let statement = client.prepare(&sql).map_err(clean)?;
+    let types: Vec<postgres::types::Type> = statement
+        .columns()
+        .iter()
+        .map(|c| c.type_().clone())
+        .collect();
+    let kinds = type_names(client, &types);
     let columns: Vec<Column> = statement
         .columns()
         .iter()
-        .map(|c| Column {
+        .zip(kinds)
+        .map(|(c, kind)| Column {
             name: c.name().to_string(),
-            kind: c.type_().name().to_string(),
+            kind,
             nullable: true,
         })
         .collect();
@@ -1322,9 +1407,10 @@ fn result_rows(client: &mut Client, request: &Request) -> Result<Value, String> 
         if let postgres::SimpleQueryMessage::Row(row) = message {
             data.push(Value::Array(
                 (0..row.len())
-                    .map(|i| match row.get(i) {
-                        Some(text) => Value::String(text.to_string()),
-                        None => Value::Null,
+                    .map(|i| match (row.get(i), types.get(i)) {
+                        (Some(text), Some(kind)) => Value::String(shown_value(text, kind)),
+                        (Some(text), None) => Value::String(text.to_string()),
+                        (None, _) => Value::Null,
                     })
                     .collect(),
             ));
@@ -1555,7 +1641,7 @@ fn apply(client: &mut Client, request: &Request) -> Result<Value, String> {
             .iter()
             .map(|p| p as &(dyn postgres::types::ToSql + Sync))
             .collect();
-        let shown = protocol::display_change(change, schema, table);
+        let shown = protocol::display_change(change, protocol::Dialect::Postgres, schema, table);
         let started = Instant::now();
         let touched = match transaction.execute(&sql, &refs) {
             Ok(touched) => touched,
@@ -1596,8 +1682,11 @@ fn structure(client: &mut Client, request: &Request) -> Result<Value, String> {
     .map_err(clean)?;
     let constraints = internal_query(
         client,
+        // PostgreSQL 18 keeps each NOT NULL as a constraint (`n`): it is
+        // already said by the column, and it is not dropped on its own.
         "SELECT conname::text, contype::text, pg_get_constraintdef(oid) \
-         FROM pg_constraint WHERE conrelid = $1::text::regclass ORDER BY contype, conname",
+         FROM pg_constraint WHERE conrelid = $1::text::regclass AND contype <> 'n' \
+         ORDER BY contype, conname",
         &[&name],
     )
     .map_err(clean)?;
@@ -1772,7 +1861,9 @@ fn columns(client: &mut Client, request: &Request) -> Result<Value, String> {
     let rows = internal_query(
         client,
         "SELECT n.nspname::text, c.relname::text, a.attname::text, \
-                format_type(a.atttypid, a.atttypmod) \
+                format_type(a.atttypid, a.atttypmod), \
+                EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid \
+                        AND i.indisprimary AND a.attnum = ANY (i.indkey)) \
          FROM pg_attribute a \
          JOIN pg_class c ON c.oid = a.attrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -1796,6 +1887,7 @@ fn columns(client: &mut Client, request: &Request) -> Result<Value, String> {
             table: r.get(1),
             name: r.get(2),
             kind: r.get(3),
+            key: r.get(4),
         })
         .collect();
     // The foreign keys, for the `JOIN … ON` the completion proposes.
@@ -2170,6 +2262,7 @@ fn dump(request: &Request, tunnel_port: Option<u16>) -> Result<Value, String> {
         (spec.no_owner, "--no-owner"),
         (spec.no_privileges, "--no-privileges"),
         (spec.clean && spec.format == "plain", "--clean"),
+        (spec.clean && spec.format == "plain", "--if-exists"),
     ] {
         if on {
             args.push(flag.into());
@@ -2188,8 +2281,62 @@ fn dump(request: &Request, tunnel_port: Option<u16>) -> Result<Value, String> {
     }
     let env = tool_environment(&request.target, &request.database, tunnel_port);
     let said = run_tool(&program, &args, &env)?;
+    // The schema of a SQL backup is made only where it is not: the backup
+    // goes back into a database that has it (public, in any new one).
+    if spec.format == "plain" && !spec.data_only {
+        schemas_if_not_exists(&request.path)?;
+    }
     let size = std::fs::metadata(&request.path).map_or(0, |m| m.len());
     Ok(json!({ "path": request.path, "tool": version, "size": size, "said": said }))
+}
+
+/// Rewrites the `CREATE SCHEMA name;` lines of a SQL backup as `CREATE SCHEMA
+/// IF NOT EXISTS name;`, a line at a time (a backup can be large).
+fn schemas_if_not_exists(path: &str) -> Result<(), String> {
+    let fail = |e: std::io::Error| format!("{path}: {e}");
+    let input = std::fs::File::open(path).map_err(fail)?;
+    let temp = format!("{path}.ardoise-tmp");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&temp).map_err(fail)?);
+    let mut reader = std::io::BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(fail)? == 0 {
+            break;
+        }
+        match line.strip_prefix(b"CREATE SCHEMA ") {
+            Some(rest) if !rest.starts_with(b"IF NOT EXISTS") => {
+                out.write_all(b"CREATE SCHEMA IF NOT EXISTS ")
+                    .map_err(fail)?;
+                out.write_all(rest).map_err(fail)?;
+            }
+            _ => out.write_all(&line).map_err(fail)?,
+        }
+    }
+    out.flush().map_err(fail)?;
+    drop(out);
+    std::fs::rename(&temp, path).map_err(fail)
+}
+
+/// The schemas a `pg_restore --list` makes (`5; 2615 16390 SCHEMA - staging
+/// owner`), and the list with them left out (a `;` before them).
+fn schemas_of_list(list: &str) -> (Vec<String>, String) {
+    let mut schemas = Vec::new();
+    let mut kept = String::new();
+    for line in list.lines() {
+        let entry = line
+            .split_once("; ")
+            .filter(|(id, _)| !id.starts_with(';'))
+            .and_then(|(_, rest)| rest.split_once(" SCHEMA - "))
+            .and_then(|(_, rest)| rest.split_whitespace().next());
+        if let Some(name) = entry {
+            schemas.push(name.to_string());
+            kept.push(';');
+        }
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    (schemas, kept)
 }
 
 /// Where a `COPY` statement is: psql reads the lines after a `COPY … FROM
@@ -2377,19 +2524,51 @@ fn dump_runs_programs(path: &str) -> Result<Option<usize>, String> {
     first_meta_line(std::io::BufReader::new(file))
 }
 
-/// How a backup file is made: `pg_restore` reads the custom and tar formats,
-/// `psql` the SQL ones.
-fn backup_kind(path: &str) -> Result<&'static str, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut head = [0u8; 512];
-    let read = file.read(&mut head).map_err(|e| e.to_string())?;
-    if head[..read.min(5)] == *b"PGDMP" {
-        Ok("custom")
-    } else if read >= 262 && &head[257..262] == b"ustar" {
-        Ok("tar")
-    } else {
-        Ok("sql")
+/// Makes the schemas of a backup where they are not (with psql), and writes
+/// the list of what to restore without them: its path, or `None` when the
+/// backup has no schema to make.
+fn schemas_made_first(
+    pg_restore: &Path,
+    path: &str,
+    env: &[(String, String)],
+) -> Result<Option<String>, String> {
+    let list = format!("{path}.ardoise-list");
+    run_tool(
+        pg_restore,
+        &[
+            "--list".into(),
+            "--file".into(),
+            list.clone(),
+            path.to_string(),
+        ],
+        env,
+    )?;
+    let text = std::fs::read_to_string(&list).map_err(|e| format!("{list}: {e}"))?;
+    let (schemas, kept) = schemas_of_list(&text);
+    if schemas.is_empty() {
+        let _ = std::fs::remove_file(&list);
+        return Ok(None);
     }
+    let (psql, _) = find_tool("psql")?;
+    for schema in &schemas {
+        run_tool(
+            &psql,
+            &[
+                "--no-password".into(),
+                "--quiet".into(),
+                "-v".into(),
+                "ON_ERROR_STOP=1".into(),
+                "-c".into(),
+                format!(
+                    "CREATE SCHEMA IF NOT EXISTS {}",
+                    protocol::quote_ident(schema)
+                ),
+            ],
+            env,
+        )?;
+    }
+    std::fs::write(&list, kept).map_err(|e| format!("{list}: {e}"))?;
+    Ok(Some(list))
 }
 
 /// Puts a backup back into the database.
@@ -2398,7 +2577,7 @@ fn restore(request: &Request, tunnel_port: Option<u16>) -> Result<Value, String>
     if request.path.is_empty() {
         return Err("no file to read".to_string());
     }
-    let kind = backup_kind(&request.path)?;
+    let kind = protocol::backup_kind(&request.path)?;
     let env = tool_environment(&request.target, &request.database, tunnel_port);
     let (program, version, args) = if kind == "sql" {
         // A dump is not trusted to run commands of this machine.
@@ -2445,10 +2624,22 @@ fn restore(request: &Request, tunnel_port: Option<u16>) -> Result<Value, String>
                 args.push(flag.into());
             }
         }
+        // Nothing dropped first: a schema the database has already (public,
+        // in any new one) is not made again, which would stop it all.
+        if !spec.clean && !spec.data_only {
+            if let Some(list) = schemas_made_first(&program, &request.path, &env)? {
+                args.push("--use-list".into());
+                args.push(list);
+            }
+        }
         args.push(request.path.clone());
         (program, version, args)
     };
-    let said = run_tool(&program, &args, &env)?;
+    let said = run_tool(&program, &args, &env);
+    if kind != "sql" {
+        let _ = std::fs::remove_file(format!("{}.ardoise-list", request.path));
+    }
+    let said = said?;
     Ok(json!({ "path": request.path, "tool": version, "kind": kind, "said": said }))
 }
 
@@ -2928,6 +3119,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_schemas_of_a_backup_are_made_only_where_they_are_not() {
+        // A SQL backup: its CREATE SCHEMA lines, and those only.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.sql");
+        std::fs::write(
+            &path,
+            "-- CREATE SCHEMA in a comment\nCREATE SCHEMA staging;\nCREATE SCHEMA IF NOT EXISTS x;\nCREATE TABLE staging.t (a int);\n",
+        )
+        .unwrap();
+        schemas_if_not_exists(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "-- CREATE SCHEMA in a comment\nCREATE SCHEMA IF NOT EXISTS staging;\nCREATE SCHEMA IF NOT EXISTS x;\nCREATE TABLE staging.t (a int);\n"
+        );
+        // The list of a compressed one: its schemas found and left out.
+        let list = ";\n; Archive created at 2026-12-10\n7; 2615 2200 SCHEMA - public pg_database_owner\n3643; 0 0 COMMENT - SCHEMA public pg_database_owner\n220; 1259 16400 TABLE public t dev\n";
+        let (schemas, kept) = schemas_of_list(list);
+        assert_eq!(schemas, vec!["public".to_string()]);
+        assert!(kept.contains(";7; 2615 2200 SCHEMA - public"), "{kept}");
+        assert!(
+            kept.contains("\n3643; 0 0 COMMENT - SCHEMA public"),
+            "{kept}"
+        );
+        assert!(
+            kept.contains("\n220; 1259 16400 TABLE public t dev"),
+            "{kept}"
+        );
+    }
+
+    #[test]
     fn a_type_loses_its_modifier_so_a_long_text_is_refused_not_cut() {
         assert_eq!(bare_type("character varying(20)"), "character varying");
         assert_eq!(bare_type("numeric(10,2)"), "numeric");
@@ -2937,6 +3158,11 @@ mod tests {
             "timestamp with time zone"
         );
         assert_eq!(bare_type("integer"), "integer");
+        // A length that is not 1 is kept by the column, not cut by the cast.
+        assert_eq!(bare_type("character(2)"), "bpchar");
+        assert_eq!(bare_type("character(2)[]"), "bpchar[]");
+        assert_eq!(bare_type("bit(8)"), "bit varying");
+        assert_eq!(bare_type("character varying"), "character varying");
         assert_eq!(bare_type("\"my(type)\""), "\"my(type)\"");
     }
 

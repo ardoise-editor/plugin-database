@@ -340,7 +340,10 @@ impl Pending {
         // How a row is found again: its primary key, or else its place.
         let key_of = |row: usize| -> Option<Vec<(String, String)>> {
             if page.primary_key.is_empty() {
-                return Some(vec![("ctid".to_string(), page.ctids.get(row)?.clone())]);
+                return Some(vec![(
+                    super::protocol::PLACE.to_string(),
+                    page.ctids.get(row)?.clone(),
+                )]);
             }
             page.primary_key
                 .iter()

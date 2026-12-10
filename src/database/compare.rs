@@ -106,6 +106,7 @@ mod tests {
             table: table.into(),
             name: name.into(),
             kind: kind.into(),
+            key: false,
         }
     }
 

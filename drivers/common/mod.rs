@@ -537,7 +537,8 @@ fn change_sql(
         let id = shape
             .row_id
             .ok_or_else(|| "the row cannot be found: the table has no primary key".to_string())?;
-        if change.key.len() != 1 || change.key[0].0 != id {
+        // The app calls it `ctid` (its name in PostgreSQL).
+        if change.key.len() != 1 || (change.key[0].0 != id && change.key[0].0 != "ctid") {
             return Err("the row cannot be found: it has no place to be found by".to_string());
         }
         conditions.push(format!("{id} = {}", engine.literal(&change.key[0].1)));
@@ -719,6 +720,13 @@ fn restore(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> 
     let text =
         std::fs::read_to_string(&request.path).map_err(|e| format!("{}: {e}", request.path))?;
     let dialect = request.target.dialect;
+    // MySQL: into the database asked for (a backup names its tables alone).
+    if dialect == protocol::Dialect::Mysql && !request.database.trim().is_empty() {
+        engine.execute(&format!(
+            "USE {}",
+            protocol::quote_ident_in(dialect, request.database.trim())
+        ))?;
+    }
     let mut statements: Vec<&str> = Vec::new();
     let mut start = 0;
     for token in protocol::sql_tokens(&text, dialect) {
@@ -752,7 +760,12 @@ fn restore(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> 
             }
         }
     }
-    Ok(json!({ "tool": "Ardoise SQL", "said": format!("{ran} statements") }))
+    Ok(json!({
+        "tool": "Ardoise SQL",
+        "kind": "sql",
+        "statements": ran,
+        "said": format!("{ran} statements")
+    }))
 }
 
 /// Rows per INSERT when a file is imported.
@@ -760,7 +773,21 @@ const IMPORT_BATCH: usize = 500;
 
 /// Puts the rows of a CSV or JSON file into a table: INSERT statements, in
 /// one transaction (all of the file or none).
+/// A session shared with the console (a DuckDB file has one): a change of
+/// the app's own would go into a transaction the user opened there, and be
+/// undone with it. It waits for that transaction to end.
+fn outside_the_users_transaction(engine: &mut dyn Engine) -> Result<(), String> {
+    if engine.in_transaction() {
+        return Err(
+            "a transaction of the console is open on this database: commit or roll it back first"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn import(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
+    outside_the_users_transaction(engine)?;
     let spec = request
         .import
         .as_ref()
@@ -826,7 +853,7 @@ fn import(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
                     .iter()
                     .zip(&spec.mapping)
                     .map(|(value, m)| match value {
-                        Some(text) => engine.literal_for(&m.kind, text),
+                        Some(text) => engine.literal_for(&m.kind, &as_boolean(&m.kind, text)),
                         None => "NULL".to_string(),
                     })
                     .collect();
@@ -858,6 +885,20 @@ fn import(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
     Ok(json!({ "imported": imported }))
 }
 
+/// A truth into a column of booleans as 1 or 0: MySQL takes no `true` in its
+/// BOOLEAN (a number), SQLite would keep it as a text. Any other value stays.
+fn as_boolean(kind: &str, text: &str) -> String {
+    let kind = kind.trim().to_lowercase();
+    if !matches!(kind.as_str(), "boolean" | "bool" | "tinyint(1)" | "bit(1)") {
+        return text.to_string();
+    }
+    match text.trim().to_lowercase().as_str() {
+        "true" | "t" | "yes" | "on" => "1".to_string(),
+        "false" | "f" | "no" | "off" => "0".to_string(),
+        _ => text.to_string(),
+    }
+}
+
 /// The start of a long statement, for the log.
 fn sql_head(sql: &str) -> String {
     match sql.char_indices().nth(200) {
@@ -867,6 +908,7 @@ fn sql_head(sql: &str) -> String {
 }
 
 fn apply(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
+    outside_the_users_transaction(engine)?;
     let (schema, table) = (request.schema.as_str(), request.table.as_str());
     let shape = engine.shape(schema, table)?;
     if !shape.is_table {
@@ -938,6 +980,9 @@ fn query(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
     let mut failed: Option<Value> = None;
     let wrapped = request.transaction && !request.target.read_only;
     if wrapped {
+        // What asks for its own transaction is the app's (a table changed):
+        // not the console's.
+        outside_the_users_transaction(engine)?;
         engine.begin()?;
     }
     for (index, sql) in request.statements.iter().enumerate() {
@@ -974,10 +1019,16 @@ fn query(engine: &mut dyn Engine, request: &Request) -> Result<Value, String> {
             });
             continue;
         }
+        // A plan is rows, though MySQL and DuckDB cannot say so before it is
+        // run.
+        let plan = protocol::sql_words(sql, request.target.dialect)
+            .first()
+            .is_some_and(|w| w == "EXPLAIN");
         let looks_like_rows = engine
             .columns_of(sql)
             .ok()
             .flatten()
+            .or_else(|| plan.then(Vec::new))
             .filter(|_| !protocol::is_multiple(sql, request.target.dialect));
         let mut result = QueryResult {
             sql: sql.clone(),

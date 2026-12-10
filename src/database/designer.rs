@@ -186,8 +186,9 @@ pub enum Problem {
     NeedsExpression,
     SeveralKeys,
     NoColumns,
-    /// SQLite cannot make this change to a table that exists.
-    SqliteLimit,
+    /// DuckDB adds a primary key to a table that exists, no other constraint,
+    /// and changes none.
+    DuckdbConstraint,
 }
 
 pub struct Designer {
@@ -457,28 +458,35 @@ pub struct ParsedIndex {
     pub extra: String,
 }
 
-/// Reads the `CREATE INDEX` statement `pg_get_indexdef` gives.
+/// Reads the `CREATE INDEX` statement `pg_get_indexdef` gives, or the one
+/// SQLite and MySQL keep (no `USING`: a btree).
 pub fn parse_index(definition: &str) -> Option<ParsedIndex> {
     let def = definition.trim();
-    let unique = def.starts_with("CREATE UNIQUE INDEX");
-    let at = def.find(" USING ")?;
-    let after = &def[at + " USING ".len()..];
-    let method_end = after.find(|c: char| c.is_whitespace() || c == '(')?;
-    let method = after[..method_end].to_string();
-    let rest = &after[method_end..];
+    let unique = def.to_ascii_uppercase().starts_with("CREATE UNIQUE INDEX");
+    let (method, rest) = match def.find(" USING ") {
+        Some(at) => {
+            let after = &def[at + " USING ".len()..];
+            let method_end = after.find(|c: char| c.is_whitespace() || c == '(')?;
+            (after[..method_end].to_string(), &after[method_end..])
+        }
+        None => {
+            let at = def.to_ascii_uppercase().find(" ON ")?;
+            ("btree".to_string(), &def[at + " ON ".len()..])
+        }
+    };
     let open = rest.find('(')?;
     let (columns, end) = group(rest, open)?;
     Some(ParsedIndex {
         unique,
         method,
         columns: columns.trim().to_string(),
-        extra: rest[end..].trim().to_string(),
+        extra: rest[end..].trim().trim_end_matches(';').trim().to_string(),
     })
 }
 
 /// A list typed with commas, cut at the commas that are not inside
 /// parentheses.
-fn split_top(text: &str) -> Vec<String> {
+pub(crate) fn split_top(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut current = String::new();
@@ -744,6 +752,18 @@ impl Designer {
     }
 
     /// The table as it is named now, for what is run before it is moved.
+    /// The schema and the name of the table as `current` writes them.
+    fn place(&self) -> (String, String) {
+        if self.creating {
+            (
+                self.schema_to.trim().to_string(),
+                self.name.trim().to_string(),
+            )
+        } else {
+            (self.schema.clone(), self.table.clone())
+        }
+    }
+
     fn current(&self) -> String {
         let d = self.dialect;
         if self.creating {
@@ -762,7 +782,18 @@ impl Designer {
 
     /// Whether the table is moved to another schema.
     pub fn moved(&self) -> bool {
-        self.dialect == Dialect::Postgres && !self.creating && self.schema_to.trim() != self.schema
+        self.can_move() && !self.creating && self.schema_to.trim() != self.schema
+    }
+
+    /// A table that exists goes to another schema (another database for
+    /// MySQL); not in SQLite nor DuckDB.
+    pub fn can_move(&self) -> bool {
+        matches!(self.dialect, Dialect::Postgres | Dialect::Mysql)
+    }
+
+    /// Comments are kept: not by SQLite.
+    pub fn has_comments(&self) -> bool {
+        self.dialect != Dialect::Sqlite
     }
 
     /// What is wrong with what was edited, first thing first.
@@ -822,19 +853,28 @@ impl Designer {
                 return Some(Problem::NeedsColumns);
             }
         }
-        // A table has one primary key: the ones that stay or are made.
-        if self.dialect == Dialect::Sqlite && !self.creating && self.sqlite_needs_rebuild() {
-            return Some(Problem::SqliteLimit);
+        if self.dialect == Dialect::Duckdb && !self.creating {
+            let changed = self.constraints.iter().any(|c| match &c.original {
+                Some(_) => c.dropped || c.modified(),
+                None => !c.dropped && c.kind != ConstraintKind::Primary,
+            });
+            if changed {
+                return Some(Problem::DuckdbConstraint);
+            }
         }
-        let keys = self
-            .constraints
-            .iter()
-            .filter(|c| c.kind == ConstraintKind::Primary && !c.dropped)
-            .count();
-        if keys > 1 {
+        // A table has one primary key: the ones that stay or are made.
+        if self.primary_keys() > 1 {
             return Some(Problem::SeveralKeys);
         }
         None
+    }
+
+    /// The primary keys that stay or are made (a table has one).
+    pub fn primary_keys(&self) -> usize {
+        self.constraints
+            .iter()
+            .filter(|c| c.kind == ConstraintKind::Primary && !c.dropped)
+            .count()
     }
 
     /// The statements that bring the table to what was edited, in an order
@@ -849,6 +889,7 @@ impl Designer {
             return self.create_statements();
         }
         let table = self.current();
+        let (schema, name) = self.place();
         let mut out: Vec<String> = Vec::new();
 
         // What is dropped, or made again, goes before the columns it may use.
@@ -940,12 +981,12 @@ impl Designer {
             }
             let again = i.original.is_some() && i.modified() && !i.renamed_only();
             if i.original.is_none() {
-                out.push(index_sql(i, &table, Dialect::Postgres));
+                out.push(index_sql(i, &schema, &name, Dialect::Postgres));
             } else if again {
                 let mut moved = i.clone();
                 moved.columns = rename_columns(&i.columns, &renames, Dialect::Postgres);
                 moved.extra = rename_columns(&i.extra, &renames, Dialect::Postgres);
-                out.push(index_sql(&moved, &table, Dialect::Postgres));
+                out.push(index_sql(&moved, &schema, &name, Dialect::Postgres));
             }
         }
 
@@ -995,15 +1036,128 @@ impl Designer {
         column_changed || constraint_changed
     }
 
+    /// Whether the statements hold their own transaction (and are run
+    /// without one around them): a SQLite table made again turns its foreign
+    /// keys off, which only works out of a transaction.
+    pub fn own_transaction(&self) -> bool {
+        self.dialect == Dialect::Sqlite && !self.creating && self.sqlite_needs_rebuild()
+    }
+
+    /// A SQLite table whose columns or constraints change is made again, as
+    /// SQLite says to do it: a new table as edited, the rows copied into it,
+    /// the old one dropped and the new one given its name, then its indexes
+    /// and triggers made again. Foreign keys are off meanwhile (dropping the
+    /// old table would delete, or refuse, the rows of other tables that point
+    /// to it) and so is the rewriting of the views and triggers that name it
+    /// (they would be found pointing to no table half way).
+    fn sqlite_rebuild(&self) -> Vec<String> {
+        let d = Dialect::Sqlite;
+        let q = |n: &str| quote_ident_in(d, n);
+        let schema = q(&self.schema);
+        let temp = format!("ardoise_rebuild_{}", self.table);
+        let renames: Vec<(&str, &str)> = self
+            .columns
+            .iter()
+            .filter(|c| !c.dropped)
+            .filter_map(|c| {
+                let original = c.original.as_ref()?;
+                (c.name.trim() != original.name).then(|| (original.name.as_str(), c.name.trim()))
+            })
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        for c in self.columns.iter().filter(|c| !c.dropped) {
+            let mut def = format!("{} {}", q(c.name.trim()), c.kind.trim());
+            if !c.nullable {
+                def.push_str(" NOT NULL");
+            }
+            if !c.default.trim().is_empty() {
+                def.push_str(&format!(" DEFAULT {}", c.default.trim()));
+            }
+            parts.push(def);
+        }
+        for c in self.constraints.iter().filter(|c| !c.dropped) {
+            let mut made = c.clone();
+            made.columns = rename_columns(&c.columns, &renames, d);
+            made.expr = rename_columns(&c.expr, &renames, d);
+            // The names the driver gives to what SQLite does not name stay
+            // unnamed in the new table.
+            if c.original.as_ref().is_some_and(|o| o.name == c.name.trim())
+                && sqlite_unnamed(c.name.trim())
+            {
+                made.name = String::new();
+            }
+            parts.push(constraint_sql(&made, d));
+        }
+        let mut out = vec![
+            "PRAGMA foreign_keys = OFF".to_string(),
+            "PRAGMA legacy_alter_table = ON".to_string(),
+            "BEGIN".to_string(),
+            format!(
+                "CREATE TABLE {schema}.{} (\n  {}\n)",
+                q(&temp),
+                parts.join(",\n  ")
+            ),
+        ];
+        // The rows, column by column: the ones that stay, under their new
+        // names; a new column takes its default.
+        let kept: Vec<(String, String)> = self
+            .columns
+            .iter()
+            .filter(|c| !c.dropped)
+            .filter_map(|c| Some((q(c.name.trim()), q(&c.original.as_ref()?.name))))
+            .collect();
+        if !kept.is_empty() {
+            let (to, from): (Vec<String>, Vec<String>) = kept.into_iter().unzip();
+            out.push(format!(
+                "INSERT INTO {schema}.{} ({}) SELECT {} FROM {schema}.{}",
+                q(&temp),
+                to.join(", "),
+                from.join(", "),
+                q(&self.table)
+            ));
+        }
+        out.push(format!("DROP TABLE {schema}.{}", q(&self.table)));
+        out.push(format!(
+            "ALTER TABLE {schema}.{} RENAME TO {}",
+            q(&temp),
+            q(&self.table)
+        ));
+        for i in self.indexes.iter().filter(|i| !i.dropped) {
+            let mut moved = i.clone();
+            moved.columns = rename_columns(&i.columns, &renames, d);
+            moved.extra = rename_columns(&i.extra, &renames, d);
+            out.push(index_sql(&moved, &self.schema, &self.table, d));
+        }
+        // The triggers, as they were written (a column they name and that is
+        // renamed is theirs to follow: SQLite tells if one no longer works).
+        out.extend(self.original.extra.triggers.iter().cloned());
+        out.push("PRAGMA legacy_alter_table = OFF".to_string());
+        // A new name last: what points to the table follows it.
+        if self.name.trim() != self.table {
+            out.push(format!(
+                "ALTER TABLE {schema}.{} RENAME TO {}",
+                q(&self.table),
+                q(self.name.trim())
+            ));
+        }
+        out.push("COMMIT".to_string());
+        out.push("PRAGMA foreign_keys = ON".to_string());
+        out
+    }
+
     /// `statements` for MySQL, MariaDB and SQLite.
     fn statements_other(&self) -> Vec<String> {
         if self.creating {
             return self.create_statements_other();
         }
+        if self.dialect == Dialect::Sqlite && self.sqlite_needs_rebuild() {
+            return self.sqlite_rebuild();
+        }
         let d = self.dialect;
         let mysql = d == Dialect::Mysql;
         let q = |name: &str| quote_ident_in(d, name);
         let table = self.current();
+        let (schema, name) = self.place();
         let mut out: Vec<String> = Vec::new();
 
         // What is dropped, or made again, goes before the columns it uses.
@@ -1081,6 +1235,30 @@ impl Designer {
                         }
                         out.push(def);
                     }
+                    if d == Dialect::Duckdb {
+                        let alter = format!("ALTER TABLE {table} ALTER COLUMN {name}");
+                        if c.kind.trim() != original.kind {
+                            out.push(format!("{alter} TYPE {}", c.kind.trim()));
+                        }
+                        let default = c.default.trim();
+                        if default != original.default.clone().unwrap_or_default().trim() {
+                            out.push(if default.is_empty() {
+                                format!("{alter} DROP DEFAULT")
+                            } else {
+                                format!("{alter} SET DEFAULT {default}")
+                            });
+                        }
+                        if c.nullable != original.nullable {
+                            out.push(if c.nullable {
+                                format!("{alter} DROP NOT NULL")
+                            } else {
+                                format!("{alter} SET NOT NULL")
+                            });
+                        }
+                        if c.comment.trim() != original.comment.trim() {
+                            out.push(column_comment(&table, c.name.trim(), &c.comment));
+                        }
+                    }
                 }
                 (None, false) => out.extend(add_column_sql(&table, c, d)),
                 (None, true) => {}
@@ -1102,7 +1280,13 @@ impl Designer {
                 continue;
             }
             let again = c.original.is_some() && c.modified();
-            if c.original.is_none() || again {
+            if d == Dialect::Duckdb && c.original.is_none() {
+                // Its only one: `ADD PRIMARY KEY`, without a name.
+                out.push(format!(
+                    "ALTER TABLE {table} ADD PRIMARY KEY ({})",
+                    c.columns.trim()
+                ));
+            } else if c.original.is_none() || again {
                 let mut made = c.clone();
                 if again {
                     made.columns = rename_columns(&c.columns, &renames, d);
@@ -1120,27 +1304,31 @@ impl Designer {
             }
             let again = i.original.is_some() && i.modified();
             if i.original.is_none() {
-                out.push(index_sql(i, &table, d));
+                out.push(index_sql(i, &schema, &name, d));
             } else if again {
                 let mut moved = i.clone();
                 moved.columns = rename_columns(&i.columns, &renames, d);
                 moved.extra = rename_columns(&i.extra, &renames, d);
-                out.push(index_sql(&moved, &table, d));
+                out.push(index_sql(&moved, &schema, &name, d));
             }
         }
 
-        // The table: its comment (MySQL), then its name.
-        if mysql && self.comment.trim() != self.original.comment.trim() {
-            out.push(format!(
-                "ALTER TABLE {table} COMMENT = {}",
-                quote_literal_in(d, self.comment.trim())
-            ));
+        // The table: its comment (MySQL, DuckDB), then its place and name.
+        if self.comment.trim() != self.original.comment.trim() {
+            if mysql {
+                out.push(format!(
+                    "ALTER TABLE {table} COMMENT = {}",
+                    quote_literal_in(d, self.comment.trim())
+                ));
+            } else if d == Dialect::Duckdb {
+                out.push(table_comment(&table, &self.comment));
+            }
         }
-        if self.name.trim() != self.table {
+        if self.name.trim() != self.table || self.moved() {
             out.push(if mysql {
                 format!(
                     "RENAME TABLE {table} TO {}.{}",
-                    q(&self.schema),
+                    q(self.schema_to.trim()),
                     q(self.name.trim())
                 )
             } else {
@@ -1151,10 +1339,46 @@ impl Designer {
     }
 
     /// `create_statements` for MySQL, MariaDB and SQLite.
+    /// DuckDB has no column that numbers itself: a key of one whole-number
+    /// column with no default is given a sequence (the column, the name of
+    /// the sequence), as SQLite numbers its `INTEGER PRIMARY KEY`.
+    fn duckdb_counter(&self) -> Option<(String, String)> {
+        if self.dialect != Dialect::Duckdb || !self.creating {
+            return None;
+        }
+        let key = self
+            .constraints
+            .iter()
+            .find(|c| !c.dropped && c.kind == ConstraintKind::Primary)?;
+        let columns: Vec<&str> = key.columns.split(',').map(str::trim).collect();
+        let [column] = columns[..] else {
+            return None;
+        };
+        let c = self
+            .columns
+            .iter()
+            .find(|c| !c.dropped && c.name.trim() == column)?;
+        let whole = matches!(
+            c.kind.trim().to_ascii_uppercase().as_str(),
+            "INTEGER" | "INT" | "BIGINT" | "SMALLINT" | "HUGEINT"
+        );
+        (whole && c.default.trim().is_empty()).then(|| {
+            let (schema, name) = self.place();
+            let sequence = format!(
+                "{}.{}",
+                quote_ident_in(Dialect::Duckdb, &schema),
+                quote_ident_in(Dialect::Duckdb, &format!("{name}_{column}_seq"))
+            );
+            (column.to_string(), sequence)
+        })
+    }
+
     fn create_statements_other(&self) -> Vec<String> {
         let d = self.dialect;
         let mysql = d == Dialect::Mysql;
         let table = self.current();
+        let (schema, name) = self.place();
+        let counter = self.duckdb_counter();
         let mut parts: Vec<String> = Vec::new();
         for c in self.columns.iter().filter(|c| !c.dropped) {
             let mut def = format!("{} {}", quote_ident_in(d, c.name.trim()), c.kind.trim());
@@ -1163,6 +1387,14 @@ impl Designer {
             }
             if !c.default.trim().is_empty() {
                 def.push_str(&format!(" DEFAULT {}", c.default.trim()));
+            } else if let Some((_, sequence)) = counter
+                .as_ref()
+                .filter(|(column, _)| column == c.name.trim())
+            {
+                def.push_str(&format!(
+                    " DEFAULT nextval({})",
+                    quote_literal_in(d, sequence)
+                ));
             }
             if mysql && !c.comment.trim().is_empty() {
                 def.push_str(&format!(
@@ -1182,9 +1414,23 @@ impl Designer {
                 quote_literal_in(d, self.comment.trim())
             ));
         }
-        let mut out = vec![create];
+        let mut out = Vec::new();
+        if let Some((_, sequence)) = &counter {
+            out.push(format!("CREATE SEQUENCE {sequence}"));
+        }
+        out.push(create);
         for i in self.indexes.iter().filter(|i| !i.dropped) {
-            out.push(index_sql(i, &table, d));
+            out.push(index_sql(i, &schema, &name, d));
+        }
+        if d == Dialect::Duckdb {
+            if !self.comment.trim().is_empty() {
+                out.push(table_comment(&table, &self.comment));
+            }
+            for c in self.columns.iter().filter(|c| !c.dropped) {
+                if !c.comment.trim().is_empty() {
+                    out.push(column_comment(&table, c.name.trim(), &c.comment));
+                }
+            }
         }
         out
     }
@@ -1192,6 +1438,7 @@ impl Designer {
     /// The statements that make a new table.
     fn create_statements(&self) -> Vec<String> {
         let table = self.current();
+        let (schema, name) = self.place();
         let mut parts: Vec<String> = Vec::new();
         for c in self.columns.iter().filter(|c| !c.dropped) {
             let mut def = format!(
@@ -1215,7 +1462,7 @@ impl Designer {
             parts.join(",\n  ")
         )];
         for i in self.indexes.iter().filter(|i| !i.dropped) {
-            out.push(index_sql(i, &table, Dialect::Postgres));
+            out.push(index_sql(i, &schema, &name, Dialect::Postgres));
         }
         if !self.comment.trim().is_empty() {
             out.push(table_comment(&table, &self.comment));
@@ -1316,7 +1563,7 @@ fn add_column_sql(table: &str, c: &EditColumn, d: Dialect) -> Vec<String> {
         ));
     }
     let mut out = vec![add];
-    if d == Dialect::Postgres && !c.comment.trim().is_empty() {
+    if matches!(d, Dialect::Postgres | Dialect::Duckdb) && !c.comment.trim().is_empty() {
         out.push(column_comment(table, c.name.trim(), &c.comment));
     }
     out
@@ -1400,11 +1647,30 @@ fn rename_columns(text: &str, renames: &[(&str, &str)], d: Dialect) -> String {
     out
 }
 
-fn index_sql(i: &EditIndex, table: &str, d: Dialect) -> String {
-    let name = if i.name.trim().is_empty() {
-        String::new()
-    } else {
-        format!("{} ", quote_ident_in(d, i.name.trim()))
+/// A name the SQLite driver gives to a constraint that has none.
+fn sqlite_unnamed(name: &str) -> bool {
+    let numbered = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    name == "PRIMARY"
+        || name.starts_with("sqlite_autoindex_")
+        || numbered("fk_")
+        || numbered("check_")
+}
+
+/// SQLite names the schema on the index, not on the table (`"main"."idx"
+/// ON "t"`): the others on the table.
+fn index_sql(i: &EditIndex, schema: &str, table: &str, d: Dialect) -> String {
+    let q = |n: &str| quote_ident_in(d, n);
+    let (name, table) = match (d, i.name.trim()) {
+        (Dialect::Sqlite, "") => (String::new(), q(table)),
+        (Dialect::Sqlite, name) => (format!("{}.{} ", q(schema), q(name)), q(table)),
+        (_, "") => (String::new(), format!("{}.{}", q(schema), q(table))),
+        (_, name) => (
+            format!("{} ", q(name)),
+            format!("{}.{}", q(schema), q(table)),
+        ),
     };
     let method = if d != Dialect::Postgres || i.method == "btree" || i.method.is_empty() {
         String::new()
@@ -1490,6 +1756,31 @@ mod tests {
     }
 
     #[test]
+    fn a_mysql_table_moves_to_another_database_and_duckdb_keeps_comments() {
+        let mut d = other(Dialect::Mysql);
+        d.schema_to = "archive".into();
+        assert!(d.moved());
+        assert_eq!(
+            d.statements(),
+            vec!["RENAME TABLE `shop`.`items` TO `archive`.`items`"]
+        );
+        let mut d = other(Dialect::Sqlite);
+        d.schema_to = "archive".into();
+        assert!(!d.moved());
+        assert!(d.statements().is_empty());
+        let mut d = other(Dialect::Duckdb);
+        d.comment = "things".into();
+        d.columns[1].comment = "what it's called".into();
+        assert_eq!(
+            d.statements(),
+            vec![
+                "COMMENT ON COLUMN \"shop\".\"items\".\"label\" IS 'what it''s called'",
+                "COMMENT ON TABLE \"shop\".\"items\" IS 'things'",
+            ]
+        );
+    }
+
+    #[test]
     fn a_mysql_table_is_changed_with_its_own_statements() {
         let mut d = other(Dialect::Mysql);
         assert!(d.statements().is_empty(), "{:?}", d.statements());
@@ -1545,17 +1836,47 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_refuses_what_only_a_rebuilt_table_can_do() {
+    fn sqlite_makes_the_table_again_for_what_alter_cannot_do() {
         let mut d = other(Dialect::Sqlite);
-        d.columns[1].kind = "text".into();
-        assert_eq!(d.problem(), Some(Problem::SqliteLimit));
-        d.columns[1].kind = "varchar(50)".into();
+        // A rename alone is an ALTER.
         d.columns[1].name = "title".into();
         assert_eq!(d.problem(), None);
+        assert!(!d.own_transaction());
         assert_eq!(
             d.statements(),
             vec!["ALTER TABLE \"shop\".\"items\" RENAME COLUMN \"label\" TO \"title\""]
         );
+        // A new type: the table is made again, the rows copied under the new
+        // name, foreign keys off meanwhile.
+        d.columns[1].kind = "text".into();
+        assert_eq!(d.problem(), None);
+        assert!(d.own_transaction());
+        let sql = d.statements();
+        assert_eq!(sql[0], "PRAGMA foreign_keys = OFF");
+        assert_eq!(sql.last().unwrap(), "PRAGMA foreign_keys = ON");
+        assert!(sql.iter().any(|s| s.starts_with(
+            "CREATE TABLE \"shop\".\"ardoise_rebuild_items\" (\n  \"id\" int NOT NULL"
+        )));
+        assert!(
+            sql.iter().any(|s| s.contains("\"title\" text NOT NULL")),
+            "{sql:#?}"
+        );
+        assert!(
+            sql.iter().any(|s| s
+                .starts_with("INSERT INTO \"shop\".\"ardoise_rebuild_items\" (\"id\", \"title\"")
+                && s.contains("SELECT \"id\", \"label\"")),
+            "{sql:#?}"
+        );
+        let drop = sql
+            .iter()
+            .position(|s| s == "DROP TABLE \"shop\".\"items\"")
+            .unwrap();
+        assert_eq!(
+            sql[drop + 1],
+            "ALTER TABLE \"shop\".\"ardoise_rebuild_items\" RENAME TO \"items\""
+        );
+        // The key keeps no name the driver made up.
+        assert!(sql[3].contains("\n  PRIMARY KEY (id)\n"), "{}", sql[3]);
     }
 
     use super::*;
@@ -1690,6 +2011,19 @@ mod tests {
             ("gin", "lower(a), b")
         );
         assert_eq!(i.extra, "WHERE (b > 0)");
+        // SQLite keeps what was typed: no USING.
+        let i = parse_index(
+            "CREATE unique INDEX by_city ON customers (city, lower(name)) WHERE city IS NOT NULL",
+        )
+        .unwrap();
+        assert!(i.unique);
+        assert_eq!(
+            (i.method.as_str(), i.columns.as_str(), i.extra.as_str()),
+            ("btree", "city, lower(name)", "WHERE city IS NOT NULL")
+        );
+        // DuckDB ends it with a semicolon.
+        let i = parse_index("CREATE INDEX i ON t(a);").unwrap();
+        assert_eq!((i.columns.as_str(), i.extra.as_str()), ("a", ""));
     }
 
     #[test]

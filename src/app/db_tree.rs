@@ -73,6 +73,9 @@ impl App {
                             self.set_status(t!("db.diagram_empty"), false);
                         } else {
                             let mermaid = database::diagram::to_mermaid(&diagram);
+                            // The tab says what it shows, as the tab of a
+                            // table does: "Diagram of public".
+                            let title = t!("db.diagram_title", schema = schema).to_string();
                             self.diagram = Some(database::diagram::Shown {
                                 title: schema,
                                 diagram,
@@ -80,11 +83,19 @@ impl App {
                             });
                             return Task::effect(crate::task::Effect::OpenTab(
                                 crate::ui::DIAGRAM.into(),
-                                t!("db.diagram").to_string(),
+                                title,
                             ));
                         }
                     }
                     Err(error) => self.set_status(error, true),
+                }
+                Task::none()
+            }
+            DbMsg::PlanToggle(place) => {
+                if let Some(plan) = self.plan.as_mut() {
+                    if !plan.folded.remove(&place) {
+                        plan.folded.insert(place);
+                    }
                 }
                 Task::none()
             }
@@ -127,10 +138,17 @@ impl App {
                 }
                 n.running = true;
                 n.error = None;
-                let statement = format!(
-                    "CREATE SCHEMA {}",
-                    database::protocol::quote_ident(n.name.trim())
-                );
+                // Quoted as its system quotes (MySQL: backticks).
+                let conn = n.conn;
+                let dialect = self
+                    .db
+                    .connection(conn)
+                    .map(|c| c.dialect)
+                    .unwrap_or_default();
+                let Some(n) = self.db.new_schema.as_ref() else {
+                    return Task::none();
+                };
+                let statement = database::ddl::create_schema(dialect, &n.name);
                 let target = (n.conn, n.database.clone(), n.name.trim().to_string());
                 self.admin_run_schema(target, statement)
             }
@@ -156,6 +174,7 @@ impl App {
                                 text: ddl::table_ddl(&key.2, &key.3, &structure),
                                 sql: true,
                                 image: None,
+                                source: Some((key.0, key.1.clone())),
                             });
                         }
                         for tab in self.db_tabs.values_mut() {
@@ -174,6 +193,7 @@ impl App {
                                 text: error,
                                 sql: false,
                                 image: None,
+                                source: None,
                             });
                         }
                     }
@@ -188,6 +208,7 @@ impl App {
                         text: ddl::table_ddl(&key.2, &key.3, structure),
                         sql: true,
                         image: None,
+                        source: Some((key.0, key.1.clone())),
                     });
                     return Task::none();
                 }
@@ -222,10 +243,11 @@ impl App {
                             &structure,
                             database::seed::ROWS,
                         );
+                        let on = self.db_console_to(key.0, key.1.clone());
                         self.db.console.append_query(&sql);
                         self.db.console.save();
                         self.db.console.tab = database::console::ConsoleTab::Queries;
-                        self.db.console.open = true;
+                        return Task::batch([log, on, self.db_show_console(true)]);
                     }
                     Err(error) => self.set_status(error, true),
                 }
@@ -268,7 +290,7 @@ impl App {
                     },
                 )
             }
-            DbMsg::Definition(conn, _database, schema, name, done) => {
+            DbMsg::Definition(conn, database, schema, name, done) => {
                 let log = self.db_log(conn, &done.executed);
                 let sql = done.result.is_ok();
                 self.db.text = Some(TextView {
@@ -279,6 +301,7 @@ impl App {
                     },
                     sql,
                     image: None,
+                    source: Some((conn, database)),
                 });
                 log
             }
@@ -304,7 +327,7 @@ impl App {
                                 (
                                     format!(
                                         "{title} ({}{what})",
-                                        database::protocol::human_size(bytes.len() as i64)
+                                        database::human_size(bytes.len() as i64)
                                     ),
                                     database::binary::hex_dump(&bytes),
                                     database::binary::image_svg(&bytes),
@@ -317,6 +340,7 @@ impl App {
                             text,
                             sql: false,
                             image,
+                            source: None,
                         });
                     }
                 }
@@ -374,10 +398,15 @@ impl App {
             DbMsg::TextToConsole => {
                 if self.db.text.as_ref().is_some_and(|v| v.sql) {
                     let view = self.db.text.take().expect("checked");
+                    // To the console of the data source it is written for.
+                    let on = match view.source.clone() {
+                        Some((conn, database)) => self.db_console_to(conn, database),
+                        None => Task::none(),
+                    };
                     self.db.console.append_query(&view.text);
                     self.db.console.save();
                     self.db.console.tab = database::console::ConsoleTab::Queries;
-                    self.db.console.open = true;
+                    return Task::batch([on, self.db_show_console(true)]);
                 }
                 Task::none()
             }

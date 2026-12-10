@@ -306,16 +306,30 @@ impl Engine for Session {
         let system = if request.scope.system_schemas {
             ""
         } else {
-            "WHERE schema_name NOT IN ('information_schema', 'pg_catalog')"
+            "AND schema_name NOT IN ('information_schema', 'pg_catalog')"
         };
+        // The schemas of the file, an empty one too (just made, it is
+        // shown), then what is in them.
+        let mut schemas: Vec<Schema> = self
+            .internal(&format!(
+                "SELECT DISTINCT schema_name FROM duckdb_schemas() \
+                 WHERE database_name = current_database() {system} ORDER BY schema_name"
+            ))?
+            .iter()
+            .map(|r| Schema {
+                name: cell(r, 0),
+                ..Schema::default()
+            })
+            .collect();
         let rows = self.internal(&format!(
             "SELECT schema_name, name, kind FROM ( \
-               SELECT schema_name, table_name AS name, 'table' AS kind FROM duckdb_tables() \
+               SELECT database_name, schema_name, table_name AS name, 'table' AS kind \
+               FROM duckdb_tables() \
                UNION ALL \
-               SELECT schema_name, view_name, 'view' FROM duckdb_views() WHERE NOT internal \
-             ) {system} ORDER BY schema_name, name"
+               SELECT database_name, schema_name, view_name, 'view' FROM duckdb_views() \
+               WHERE NOT internal \
+             ) WHERE database_name = current_database() {system} ORDER BY schema_name, name"
         ))?;
-        let mut schemas: Vec<Schema> = Vec::new();
         for r in &rows {
             let schema = cell(r, 0);
             if !schemas.iter().any(|s| s.name == schema) {
@@ -489,7 +503,8 @@ impl Engine for Session {
         let (s, t) = (literal(schema), literal(table));
         let columns: Vec<ColumnDef> = self
             .internal(&format!(
-                "SELECT column_name, data_type, is_nullable, column_default FROM duckdb_columns() \
+                "SELECT column_name, data_type, is_nullable, column_default, \
+                 COALESCE(comment, '') FROM duckdb_columns() \
                  WHERE schema_name = {s} AND table_name = {t} ORDER BY column_index"
             ))?
             .iter()
@@ -500,7 +515,7 @@ impl Engine for Session {
                 default: r.get(3).cloned().flatten(),
                 identity: String::new(),
                 generated: false,
-                comment: String::new(),
+                comment: cell(r, 4),
             })
             .collect();
         if columns.is_empty() {
@@ -590,11 +605,19 @@ impl Engine for Session {
                 ),
             })
             .collect();
+        let comment = self
+            .internal(&format!(
+                "SELECT COALESCE(comment, '') FROM duckdb_tables() \
+                 WHERE schema_name = {s} AND table_name = {t}"
+            ))?
+            .first()
+            .map(|r| cell(r, 0))
+            .unwrap_or_default();
         Ok(Structure {
             columns,
             constraints,
             indexes,
-            comment: String::new(),
+            comment,
             referenced_by,
             extra: Box::default(),
         })
@@ -624,6 +647,15 @@ impl Engine for Session {
         } else {
             "schema_name NOT IN ('information_schema', 'pg_catalog')"
         };
+        // The columns of the primary keys, for the diagram.
+        let primary: Vec<(String, String, Vec<String>)> = self
+            .internal(
+                "SELECT schema_name, table_name, array_to_string(constraint_column_names, ',') \
+                 FROM duckdb_constraints() WHERE constraint_type = 'PRIMARY KEY' LIMIT 20000",
+            )?
+            .iter()
+            .map(|r| (cell(r, 0), cell(r, 1), names(&cell(r, 2))))
+            .collect();
         let columns = self
             .internal(&format!(
                 "SELECT schema_name, table_name, column_name, data_type FROM duckdb_columns() \
@@ -632,11 +664,18 @@ impl Engine for Session {
                 protocol::MAX_COMPLETION_COLUMNS
             ))?
             .iter()
-            .map(|r| TableColumn {
-                schema: cell(r, 0),
-                table: cell(r, 1),
-                name: cell(r, 2),
-                kind: cell(r, 3),
+            .map(|r| {
+                let (schema, table, name) = (cell(r, 0), cell(r, 1), cell(r, 2));
+                let key = primary
+                    .iter()
+                    .any(|(s, t, cols)| *s == schema && *t == table && cols.contains(&name));
+                TableColumn {
+                    schema,
+                    table,
+                    name,
+                    kind: cell(r, 3),
+                    key,
+                }
             })
             .collect();
         let keys = self
@@ -781,6 +820,74 @@ mod tests {
         assert_eq!(view["editable"], false);
     }
 
+    /// The one session of a file is shared with the console: while the user
+    /// has a transaction open there, a change of the app's own waits (it
+    /// would be undone with that transaction).
+    #[test]
+    fn a_change_waits_for_the_transaction_of_the_console() {
+        let (_dir, path) = database();
+        let open = |r: &Request| Session::open(r).map(|s| Box::new(s) as Box<dyn Engine>);
+        let mut slot = None;
+        let mut ask = |request: Json| {
+            let mut request = request;
+            request["target"] = json!({ "database": path, "dialect": "duckdb" });
+            common::run(&request.to_string(), &mut slot, &open, true)
+        };
+        let began = ask(json!({"op": "query", "statements": ["BEGIN", "UPDATE customers SET name = 'Z' WHERE id = 1"]})).unwrap();
+        assert_eq!(began["in_transaction"], true);
+        let change = json!({"op": "apply", "schema": "main", "table": "customers", "changes": [
+            {"kind": "update", "key": [["id", "2"]], "set": [["name", "Bobby"]]}]});
+        let refused = ask(change.clone()).unwrap_err();
+        assert!(refused.contains("transaction of the console"), "{refused}");
+        let altered = ask(json!({"op": "query", "transaction": true,
+            "statements": ["ALTER TABLE customers ADD COLUMN x INTEGER"]}));
+        assert!(altered.is_err());
+        // The console's own statements still go into it.
+        let more = ask(
+            json!({"op": "query", "statements": ["UPDATE customers SET name = 'Y' WHERE id = 1"]}),
+        )
+        .unwrap();
+        assert_eq!(more["in_transaction"], true);
+        ask(json!({"op": "query", "statements": ["ROLLBACK"]})).unwrap();
+        assert_eq!(ask(change).unwrap()["applied"], 1);
+    }
+
+    /// A table without a primary key: its rows are found by their place,
+    /// which the app names `ctid`.
+    #[test]
+    fn a_row_without_a_key_is_changed_by_its_place() {
+        let (_dir, path) = database();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE loose (n INTEGER, s VARCHAR); INSERT INTO loose VALUES (1, 'a'), (2, NULL);")
+            .unwrap();
+        let page = call(
+            &path,
+            json!({"op": "rows", "schema": "main", "table": "loose", "limit": 10}),
+        )
+        .unwrap();
+        assert_eq!(page["editable"], true);
+        let places = page["ctids"].as_array().unwrap().clone();
+        assert_eq!(places.len(), 2);
+        let done = call(
+            &path,
+            json!({"op": "apply", "schema": "main", "table": "loose", "changes": [
+                {"kind": "update", "key": [["ctid", places[0]]], "set": [["s", "b"]],
+                 "original": [["n", "1"], ["s", "a"]]},
+                {"kind": "delete", "key": [["ctid", places[1]]], "set": [],
+                 "original": [["n", "2"], ["s", null]]},
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(done["applied"], 2, "{done}");
+        let after = call(
+            &path,
+            json!({"op": "rows", "schema": "main", "table": "loose", "limit": 10}),
+        )
+        .unwrap();
+        assert_eq!(after["rows"], json!([["1", "b"]]));
+    }
+
     #[test]
     fn a_change_is_applied_and_a_filter_reads() {
         let (_dir, path) = database();
@@ -811,6 +918,25 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_just_made_is_in_the_tree_though_empty() {
+        let (_dir, path) = database();
+        call(
+            &path,
+            json!({"op": "query", "statements": ["CREATE SCHEMA essai"]}),
+        )
+        .unwrap();
+        let tree = call(&path, json!({"op": "tree"})).unwrap();
+        let schemas: Vec<&str> = tree["databases"][0]["schemas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        // Once each, those of the file only.
+        assert_eq!(schemas, ["essai", "main"], "{tree}");
+    }
+
+    #[test]
     fn the_structure_the_definition_and_the_catalog_are_read() {
         let (_dir, path) = database();
         let s = call(
@@ -838,7 +964,35 @@ mod tests {
         assert!(columns
             .iter()
             .any(|c| c.table == "orders" && c.name == "placed"));
+        // The key is the one of the table, not a column called id.
+        let key = |table: &str, name: &str| {
+            columns
+                .iter()
+                .find(|c| c.table == table && c.name == name)
+                .unwrap()
+                .key
+        };
+        assert!(key("customers", "id") && !key("customers", "name"));
         assert!(catalog["foreign_keys"][0]["ref_table"] == "customers");
+    }
+
+    #[test]
+    fn a_plan_is_rows_though_it_cannot_be_described_first() {
+        let (_dir, path) = database();
+        for sql in [
+            "EXPLAIN (FORMAT JSON) SELECT * FROM customers",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM customers",
+        ] {
+            let ran = call(&path, json!({"op": "query", "statements": [sql]})).unwrap();
+            let result = &ran["results"][0];
+            assert_eq!(result["has_rows"], true, "{ran}");
+            assert_eq!(result["columns"][1], "explain_value");
+            let plan = result["rows"][0][1].as_str().unwrap();
+            assert!(
+                plan.contains("SEQ_SCAN") || plan.contains("TABLE_SCAN"),
+                "{plan}"
+            );
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use super::Task;
 
 use super::{App, Message};
+use crate::database::ddl;
 use crate::database::import::{self, Format};
 use crate::database::{
     self, Backup, BackupFlag, CopyField, CopyTable, DbMsg, HealthTab, HealthView, Import, TableRef,
@@ -22,12 +23,14 @@ impl App {
                     sessions: None,
                     sessions_loading: false,
                     roles: None,
+                    roles_loading: false,
                     database,
                     data: None,
                     loading: true,
                     error: None,
                     tab: HealthTab::Tables,
                     running: None,
+                    done: None,
                 });
                 self.db_health_load()
             }
@@ -146,12 +149,18 @@ impl App {
                     }
                     Ok(sql) => {
                         let title = t!("db.compare_result").to_string();
+                        // The SQL is to run on the schema it was compared with.
+                        let target = c
+                            .picked
+                            .and_then(|at| c.choices.get(at))
+                            .map(|(conn, database, _)| (*conn, database.clone()));
                         self.db.compare = None;
                         self.db.text = Some(database::TextView {
                             title,
                             text: sql,
                             sql: true,
                             image: None,
+                            source: target,
                         });
                     }
                     Err(error) => c.error = Some(error),
@@ -235,7 +244,7 @@ impl App {
                 let conn = self.db.health.as_ref().map(|h| h.conn);
                 let log = conn.map_or_else(Task::none, |c| self.db_log(c, &done.executed));
                 if let Some(view) = self.db.health.as_mut() {
-                    view.loading = false;
+                    view.roles_loading = false;
                     match done.result {
                         Ok(list) => {
                             view.roles = Some(list);
@@ -277,6 +286,7 @@ impl App {
                 if let Some(view) = self.db.health.as_mut() {
                     view.running = Some(statement.clone());
                     view.error = None;
+                    view.done = None;
                 }
                 Task::perform(
                     database::run_statements_in(params, database, vec![statement]),
@@ -293,10 +303,11 @@ impl App {
                 let Some(view) = self.db.health.as_mut() else {
                     return log;
                 };
-                view.running = None;
+                let ran = view.running.take();
                 match failure {
                     // The numbers are read again: what was cleaned shows.
                     None => {
+                        view.done = ran;
                         let sessions = self.db_sessions_load();
                         let roles = self.db_roles_load();
                         Task::batch([log, self.db_health_load(), sessions, roles])
@@ -307,13 +318,79 @@ impl App {
                     }
                 }
             }
+            DbMsg::ObjectToConsole(conn, database, sql) => {
+                let on = self.db_console_to(conn, database);
+                let write = self.db_message(DbMsg::HealthToConsole(sql));
+                Task::batch([on, write])
+            }
+            DbMsg::CopyText(text) => crate::task::copy(text),
+            DbMsg::CopyName(conn, schema, name) => {
+                let dialect = self
+                    .db
+                    .connection(conn)
+                    .map(|c| c.dialect)
+                    .unwrap_or_default();
+                crate::task::copy(ddl::typed_name(dialect, &schema, &name))
+            }
+            DbMsg::TableSql(conn, database, schema, table, which) => {
+                let key = (conn, database, schema, table);
+                if which == database::SqlTemplate::Select {
+                    return self.db_table_sql(key, which, None);
+                }
+                if let Some(structure) = self.db.structures.get(&key).cloned() {
+                    return self.db_table_sql(key, which, Some(&structure));
+                }
+                let Some(params) = self.db_params(key.0, false) else {
+                    return self.db_ask_password(key.0);
+                };
+                let table = database::TableRef {
+                    database: key.1.clone(),
+                    schema: key.2.clone(),
+                    table: key.3.clone(),
+                };
+                Task::perform(database::structure(params, table), move |done| {
+                    Message::Db(DbMsg::TableSqlRead(key.clone(), which, done))
+                })
+            }
+            DbMsg::TableSqlRead(key, which, done) => {
+                let log = self.db_log(key.0, &done.executed);
+                match done.result {
+                    Ok(structure) => {
+                        self.db.structures.insert(key.clone(), structure.clone());
+                        Task::batch([log, self.db_table_sql(key, which, Some(&structure))])
+                    }
+                    Err(error) => {
+                        self.set_status(error, true);
+                        log
+                    }
+                }
+            }
+            DbMsg::ShowText(title, text, source) => {
+                self.db.text = Some(database::TextView {
+                    title,
+                    text,
+                    sql: true,
+                    image: None,
+                    source,
+                });
+                Task::none()
+            }
             DbMsg::HealthToConsole(sql) => {
+                // From the health window: to the console of its database.
+                let on = match self
+                    .db
+                    .health
+                    .as_ref()
+                    .map(|h| (h.conn, h.database.clone()))
+                {
+                    Some((conn, database)) => self.db_console_to(conn, database),
+                    None => Task::none(),
+                };
                 self.db.console.append_query(&sql);
                 self.db.console.save();
                 self.db.console.tab = database::console::ConsoleTab::Queries;
-                self.db.console.open = true;
                 self.db.health = None;
-                Task::none()
+                Task::batch([on, self.db_show_console(true)])
             }
             DbMsg::ImportOpen(conn, database, schema, table) => {
                 let Some(params) = self.db_params(conn, false) else {
@@ -558,7 +635,8 @@ impl App {
             }
             DbMsg::CopyOpen(conn, database, schema, table) => {
                 self.db.copy_table = Some(CopyTable {
-                    name: table.clone(),
+                    // Into its own source first: under another name.
+                    name: format!("{table}_copy"),
                     schema: schema.clone(),
                     from: (conn, database, schema, table),
                     dest: Some(conn),
@@ -571,12 +649,31 @@ impl App {
                 Task::none()
             }
             DbMsg::CopyDest(id) => {
-                if let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) {
-                    c.dest = Some(id);
-                    c.error = None;
-                    c.copied = None;
+                let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) else {
+                    return Task::none();
+                };
+                c.dest = Some(id);
+                // The name not typed: its own elsewhere, another one beside it.
+                let table = &c.from.3;
+                if c.name == *table || c.name == format!("{table}_copy") {
+                    c.name = if id == c.from.0 {
+                        format!("{table}_copy")
+                    } else {
+                        table.clone()
+                    };
                 }
-                Task::none()
+                // Its own database, until another is picked.
+                c.database = String::new();
+                c.error = None;
+                c.copied = None;
+                // Its databases and schemas are picked from its tree: read
+                // first, if it is not.
+                if matches!(self.db.trees.get(&id), Some(database::Tree::Loaded(_))) {
+                    self.db_copy_fit();
+                    Task::none()
+                } else {
+                    self.db_load_tree(id)
+                }
             }
             DbMsg::CopyField(field, text) => {
                 if let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) {
@@ -587,6 +684,9 @@ impl App {
                     }
                     c.error = None;
                     c.copied = None;
+                }
+                if field == CopyField::Database {
+                    self.db_copy_fit();
                 }
                 Task::none()
             }
@@ -686,6 +786,16 @@ impl App {
                     .connection(conn)
                     .map(|c| c.dialect)
                     .unwrap_or_default();
+                // In MySQL a schema is a database: what is restored on it
+                // goes into it, not into the database of the connection.
+                let database = if restore
+                    && dialect == database::protocol::Dialect::Mysql
+                    && !schema.is_empty()
+                {
+                    schema.clone()
+                } else {
+                    database
+                };
                 self.db.backup = Some(Backup {
                     conn,
                     dialect,
@@ -707,6 +817,7 @@ impl App {
                         ..Default::default()
                     },
                     path: None,
+                    sql_file: false,
                     running: false,
                     error: None,
                     done: None,
@@ -766,6 +877,8 @@ impl App {
             }
             DbMsg::BackupPicked(path) => {
                 if let (Some(path), Some(b)) = (path, self.db.backup.as_mut()) {
+                    b.sql_file = b.restore
+                        && database::protocol::backup_kind(&path.to_string_lossy()) == Ok("sql");
                     b.path = Some(path);
                     b.error = None;
                     b.done = None;
@@ -897,7 +1010,7 @@ impl App {
             return self.db_ask_password(conn);
         };
         if let Some(view) = self.db.health.as_mut() {
-            view.loading = true;
+            view.roles_loading = true;
         }
         let window = database::AnswerFor::Health(conn, database.clone());
         Task::perform(database::roles(params, database), move |done| {
@@ -906,6 +1019,51 @@ impl App {
                 Box::new(DbMsg::RolesLoaded(done)),
             ))
         })
+    }
+
+    /// The schema of a copy, one of the database it goes to (the one it
+    /// had, if that database has it), once the tree of the source is read.
+    pub(super) fn db_copy_fit(&mut self) {
+        let Some(c) = self.db.copy_table.as_mut().filter(|c| !c.running) else {
+            return;
+        };
+        let Some(database::Tree::Loaded(databases)) = c.dest.and_then(|d| self.db.trees.get(&d))
+        else {
+            return;
+        };
+        let Some(database) = copy_database(databases, &c.database) else {
+            return;
+        };
+        if !database.schemas.iter().any(|s| s.name == c.schema) {
+            if let Some(first) = database.schemas.first() {
+                c.schema = first.name.clone();
+            }
+        }
+    }
+
+    /// A statement of a table written in the console, on its source.
+    fn db_table_sql(
+        &mut self,
+        key: database::TableKey,
+        which: database::SqlTemplate,
+        structure: Option<&database::protocol::Structure>,
+    ) -> Task<Message> {
+        let dialect = self
+            .db
+            .connection(key.0)
+            .map(|c| c.dialect)
+            .unwrap_or_default();
+        let (schema, table) = (&key.2, &key.3);
+        let sql = match (which, structure) {
+            (database::SqlTemplate::Insert, Some(s)) => {
+                ddl::insert_template(dialect, schema, table, s)
+            }
+            (database::SqlTemplate::Update, Some(s)) => {
+                ddl::update_template(dialect, schema, table, s)
+            }
+            _ => ddl::select_template(dialect, schema, table),
+        };
+        self.db_message(DbMsg::ObjectToConsole(key.0, key.1, sql))
     }
 
     /// Reads the sessions of the server, if their tab is the one on show.
@@ -977,4 +1135,17 @@ fn read_sample(path: &std::path::Path, format: Format) -> Result<Vec<u8>, String
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     Ok(bytes)
+}
+
+/// The database a copy goes to, in the tree of its source: the one named,
+/// or the source's own (none named).
+pub(crate) fn copy_database<'a>(
+    databases: &'a [database::protocol::Database],
+    name: &str,
+) -> Option<&'a database::protocol::Database> {
+    if name.is_empty() {
+        databases.iter().find(|d| d.current).or(databases.first())
+    } else {
+        databases.iter().find(|d| d.name == name)
+    }
 }

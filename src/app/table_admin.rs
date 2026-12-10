@@ -48,6 +48,7 @@ impl App {
         what: AlterKind,
         target: (u64, String, String, String),
         statements: Vec<String>,
+        transaction: bool,
     ) -> Task<Message> {
         let (conn, database, schema, table) = target;
         let Some(params) = self.db_params(conn, false) else {
@@ -64,7 +65,7 @@ impl App {
         Task::perform(
             // All or none: a change that stops half way would leave the table
             // as neither the old one nor the new one.
-            database::run_transaction(params, target_db, statements),
+            database::run_with(None, params, target_db, statements, transaction),
             move |done| {
                 Message::Db(DbMsg::Altered(Box::new(Altered {
                     what: what.clone(),
@@ -98,7 +99,7 @@ impl App {
             c.schema.clone(),
             c.table.clone(),
         );
-        self.admin_run(what, target, vec![statement])
+        self.admin_run(what, target, vec![statement], true)
     }
 
     /// The tabs that show a table (or rows read from it).
@@ -149,13 +150,27 @@ impl App {
         }
         let tabs = self.admin_tabs(&a);
         let mut tasks = vec![log];
+        let name = format!("{}.{}", a.schema, a.table);
         let close = match &a.what {
             AlterKind::Drop => {
                 self.db.confirm = None;
+                self.set_status(t!("db.dropped_table", name = name.as_str()), false);
                 true
             }
             AlterKind::Empty => {
                 self.db.confirm = None;
+                let rows = match &a.done.result {
+                    Ok(ran) => ran.results.iter().map(|r| r.affected).sum::<u64>(),
+                    Err(_) => 0,
+                };
+                self.set_status(
+                    if rows == 1 {
+                        t!("db.emptied_table_one", name = name.as_str())
+                    } else {
+                        t!("db.emptied_table", name = name.as_str(), count = rows)
+                    },
+                    false,
+                );
                 false
             }
             AlterKind::Modify(renamed) => {
@@ -370,11 +385,11 @@ impl App {
             d.schema.clone(),
             d.table.clone(),
         );
-        // A failure leaves nothing: the session ends with its transaction open.
-        let mut all = vec!["BEGIN".to_string()];
-        all.extend(statements);
-        all.push("COMMIT".to_string());
-        self.admin_run(AlterKind::Modify(renamed), target, all)
+        // All or none: the driver runs them in its transaction (a BEGIN of
+        // their own stopped SQLite and DuckDB: one is already open), unless
+        // they hold their own (a SQLite table made again).
+        let own = d.own_transaction();
+        self.admin_run(AlterKind::Modify(renamed), target, statements, !own)
     }
 }
 

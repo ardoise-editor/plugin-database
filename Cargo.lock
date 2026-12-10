@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "ardoise-database"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "ardoise-plugin",
  "chrono",
@@ -88,8 +88,8 @@ dependencies = [
 
 [[package]]
 name = "ardoise-plugin"
-version = "0.19.0"
-source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.19.0#9b4f96394c094d7ff59c4d2ce63a3fa888332075"
+version = "0.24.0"
+source = "git+https://github.com/ardoise-editor/plugin-sdk?tag=v0.24.0#dbaa8e365e05607e7dc47460d79e9a9a343f5273"
 dependencies = [
  "serde",
  "serde_json",

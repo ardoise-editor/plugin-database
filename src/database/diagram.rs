@@ -77,7 +77,7 @@ pub fn build(catalog: &Catalog, schema: &str) -> Diagram {
         tables[at].columns.push(DiagramColumn {
             name: column.name.clone(),
             kind: column.kind.clone(),
-            key: column.name == "id",
+            key: column.key,
             foreign: false,
         });
     }
@@ -100,7 +100,7 @@ pub fn build(catalog: &Catalog, schema: &str) -> Diagram {
                         .map(|c| DiagramColumn {
                             name: c.name.clone(),
                             kind: c.kind.clone(),
-                            key: c.name == "id",
+                            key: c.key,
                             foreign: false,
                         })
                         .collect(),
@@ -368,6 +368,7 @@ mod tests {
             table: table.into(),
             name: name.into(),
             kind: kind.into(),
+            key: name == "id",
         }
     }
 
@@ -458,6 +459,44 @@ mod tests {
             (d.tables[0].columns.len(), d.tables[0].hidden),
             (MAX_ROWS, 6)
         );
+    }
+
+    #[test]
+    fn a_key_is_the_one_the_database_says_not_a_column_called_id() {
+        let mut c = catalog();
+        // A table without a key, and one whose key is its code.
+        for col in c.columns.iter_mut().filter(|c| c.table == "customers") {
+            col.key = false;
+        }
+        c.columns.push(TableColumn {
+            schema: "shop".into(),
+            table: "countries".into(),
+            name: "code".into(),
+            kind: "text".into(),
+            key: true,
+        });
+        let d = build(&c, "shop");
+        let column = |table: &str, name: &str| {
+            d.tables
+                .iter()
+                .find(|t| t.name == table)
+                .unwrap()
+                .columns
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .key
+        };
+        assert!(column("countries", "code"));
+        assert!(column("orders", "id"));
+        // customers.id is not a key of its own; the foreign key of orders
+        // to it still shows what it points to.
+        let to_customers = c
+            .foreign_keys
+            .iter()
+            .any(|f| f.ref_table == "customers" && f.ref_columns == ["id"]);
+        assert_eq!(column("customers", "id"), to_customers);
+        assert!(!column("customers", "name"));
     }
 
     #[test]

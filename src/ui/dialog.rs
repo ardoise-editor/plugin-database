@@ -2,7 +2,9 @@
 //! Schemas, Advanced, Driver), as in the Data Sources window of a JetBrains
 //! IDE; Test, Save, Duplicate, Delete.
 
-use ardoise_plugin::ui::{column, footer, row, separator, text, ButtonStyle, Node, TextStyle};
+use ardoise_plugin::ui::{
+    column, footer, notice, row, separator, text, ButtonStyle, Node, TextStyle, Tone,
+};
 
 use super::{choice, picked, Ui};
 use crate::database::protocol::{Auth, Dialect, SshAuth, SslMode};
@@ -94,9 +96,14 @@ pub fn view(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
     };
     let test = match &dialog.test {
         TestState::Idle => text(""),
-        TestState::Running => text(t!("db.testing").to_string()).style(TextStyle::Muted),
-        TestState::Ok(version) => text(t!("db.test_ok", version = version.as_str()).to_string()),
-        TestState::Failed(error) => text(error.clone()).style(TextStyle::Error),
+        // In a note, which the editor keeps above the footer (2.23), in
+        // sight: the answer of the server in green or amber.
+        TestState::Running => notice(t!("db.testing").to_string(), Tone::Quiet),
+        TestState::Ok(version) => notice(
+            t!("db.test_ok", version = version.as_str()).to_string(),
+            Tone::Good,
+        ),
+        TestState::Failed(error) => notice(error.clone(), Tone::Warn),
     };
     let can_test = dialog.valid() && dialog.test != TestState::Running;
     // At the left, the pictos (test, duplicate); at the right Cancel, Delete
@@ -134,8 +141,23 @@ pub fn view(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
 fn general(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
     let d = &dialog.draft;
     let mut form = Vec::new();
+    // The password asked for: its field first, typed in at once (the rest
+    // of the form is below, out of sight).
+    let asked = dialog.needs_password && d.auth == Auth::UserPassword;
     if dialog.needs_password {
         form.push(text(t!("db.password_needed").to_string()).style(TextStyle::Error));
+    }
+    if asked {
+        let id = format!("{:?}", Field::Password);
+        let input = ui
+            .input(&id, &dialog.password, "", |t| {
+                DbMsg::Text(Field::Password, t)
+            })
+            .secret()
+            .focused();
+        // Enter saves and connects.
+        let input = ui.submit(input, DbMsg::Save);
+        form.push(labelled(t!("db.field_password").to_string(), input));
     }
     form.push(ui.tool(
         t!("db.env_import").to_string(),
@@ -287,7 +309,7 @@ fn general(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
             Field::User,
             false,
         );
-        if d.auth == Auth::UserPassword {
+        if d.auth == Auth::UserPassword && !asked {
             let password = field(
                 ui,
                 t!("db.field_password").to_string(),
@@ -337,7 +359,8 @@ fn general(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
 fn driver_line(ui: &mut Ui, state: &State, dialect: Dialect) -> Node {
     let _ = ui;
     match state.driver_of(dialect) {
-        Driver::Ready => text(t!("db.driver_ready").to_string()).style(TextStyle::Muted),
+        Driver::Ready => text(t!("db.driver_ready", system = dialect.label()).to_string())
+            .style(TextStyle::Muted),
         Driver::Missing => text(t!("db.driver_missing_plugin").to_string()).style(TextStyle::Error),
         _ => text(t!("db.driver_checking").to_string()).style(TextStyle::Muted),
     }

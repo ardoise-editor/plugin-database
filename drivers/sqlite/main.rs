@@ -105,6 +105,11 @@ fn clean(error: rusqlite::Error) -> String {
     ) {
         return "the query was stopped: it ran past the time limit".to_string();
     }
+    // What SQLite says alone: the statement it is in is known (shown with
+    // its number), it was written out in full after it.
+    if let rusqlite::Error::SqlInputError { msg, .. } = &error {
+        return msg.clone();
+    }
     error.to_string()
 }
 
@@ -494,6 +499,26 @@ impl Engine for Session {
                 }
             }
         }
+        // The checks, as the statement that made the table writes them.
+        let made: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        for (i, (name, condition)) in checks(made.as_deref().unwrap_or(""))
+            .into_iter()
+            .enumerate()
+        {
+            constraints.push(ConstraintDef {
+                name: name.unwrap_or_else(|| format!("check_{}", i + 1)),
+                kind: ConstraintKind::Check,
+                definition: format!("CHECK ({condition})"),
+            });
+        }
         // The foreign keys of other tables that point to this one.
         let mut referenced_by = Vec::new();
         let others: Vec<String> = {
@@ -548,13 +573,28 @@ impl Engine for Session {
                 });
             }
         }
+        // Its triggers, as they were written.
+        let triggers: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1 \
+                 AND sql IS NOT NULL ORDER BY name",
+            )
+            .map_err(clean)?
+            .query_map([table], |r| r.get::<_, String>(0))
+            .map_err(clean)?
+            .collect::<Result<_, _>>()
+            .map_err(clean)?;
         Ok(Structure {
             columns,
             constraints,
             indexes,
             comment: String::new(),
             referenced_by,
-            extra: Box::default(),
+            extra: Box::new(protocol::TableExtra {
+                triggers,
+                ..Default::default()
+            }),
         })
     }
 
@@ -674,16 +714,23 @@ impl Engine for Session {
                 .conn
                 .prepare(&format!("PRAGMA table_info({})", quote(&table.name)))
                 .map_err(clean)?;
-            let found: Vec<(String, String)> = s
-                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            let found: Vec<(String, String, i64)> = s
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
                 .map_err(clean)?
                 .collect::<Result<_, _>>()
                 .map_err(clean)?;
-            columns.extend(found.into_iter().map(|(name, kind)| TableColumn {
+            columns.extend(found.into_iter().map(|(name, kind, pk)| TableColumn {
                 schema: "main".into(),
                 table: table.name.clone(),
                 name,
                 kind,
+                key: pk > 0,
             }));
             let mut s = self
                 .conn
@@ -722,6 +769,81 @@ impl Engine for Session {
     }
 }
 
+/// The `CHECK (…)` of a `CREATE TABLE`, with the name given to each after
+/// `CONSTRAINT`: what is between its parentheses. A word inside a text or a
+/// quoted name is not one.
+fn checks(sql: &str) -> Vec<(Option<String>, String)> {
+    // The statement as words and parentheses, texts and names whole.
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tokens: Vec<(String, usize)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let start = i;
+        if c == '\'' || c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c };
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == close {
+                    if close != ']' && chars.get(i + 1) == Some(&close) {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c.is_alphanumeric() || c == '_' {
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+        let token: String = chars[start..i.min(chars.len())].iter().collect();
+        if !token.trim().is_empty() {
+            tokens.push((token, start));
+        }
+    }
+    let mut found = Vec::new();
+    for (t, (token, _)) in tokens.iter().enumerate() {
+        if !token.eq_ignore_ascii_case("check")
+            || tokens.get(t + 1).map(|n| n.0.as_str()) != Some("(")
+        {
+            continue;
+        }
+        let open = tokens[t + 1].1;
+        let mut depth = 0;
+        let mut end = None;
+        for (token, at) in &tokens[t + 1..] {
+            match token.as_str() {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(*at);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else { continue };
+        let condition: String = chars[open + 1..end].iter().collect();
+        let name = (t >= 2 && tokens[t - 2].0.eq_ignore_ascii_case("constraint")).then(|| {
+            let n = &tokens[t - 1].0;
+            match n.chars().next() {
+                Some('"' | '`' | '\'') => n[1..n.len() - 1].to_string(),
+                Some('[') => n[1..n.len() - 1].to_string(),
+                _ => n.clone(),
+            }
+        });
+        found.push((name, condition.trim().to_string()));
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +874,32 @@ mod tests {
         request["target"] = json!({ "database": path, "dialect": "sqlite" });
         let open = |r: &Request| Session::open(r).map(|s| Box::new(s) as Box<dyn Engine>);
         common::run(&request.to_string(), &mut None, &open, false)
+    }
+
+    #[test]
+    fn the_checks_of_a_table_are_read() {
+        let found = checks(
+            "CREATE TABLE t (a INT CHECK (a > 0), \"check\" TEXT DEFAULT 'check (x)', \
+             b INT, CONSTRAINT \"b big\" CHECK (b < (a * 2)), [c] INT check(c IN (1, 2)))",
+        );
+        assert_eq!(
+            found,
+            vec![
+                (None, "a > 0".to_string()),
+                (Some("b big".to_string()), "b < (a * 2)".to_string()),
+                (None, "c IN (1, 2)".to_string()),
+            ]
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.db").to_string_lossy().into_owned();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE p (price NUMERIC CHECK (price >= 0))")
+            .unwrap();
+        let read = call(&path, json!({"op": "structure", "table": "p"})).unwrap();
+        let structure: Structure = serde_json::from_value(read["structure"].clone()).unwrap();
+        assert_eq!(structure.constraints[0].kind, ConstraintKind::Check);
+        assert_eq!(structure.constraints[0].definition, "CHECK (price >= 0)");
     }
 
     #[test]
@@ -973,9 +1121,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(done["applied"], 1);
+        // The app names the place as PostgreSQL does.
         let done = apply(
             "loose",
-            json!({"kind": "delete", "key": [["rowid", "2"]], "set": [],
+            json!({"kind": "delete", "key": [["ctid", "2"]], "set": [],
                    "original": [["a", "2"], ["b", "z"]]}),
         )
         .unwrap();
@@ -1127,6 +1276,43 @@ mod tests {
     }
 
     #[test]
+    fn a_truth_goes_into_a_boolean_as_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.db").to_string_lossy().into_owned();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE flags (name TEXT, on_ BOOLEAN)")
+            .unwrap();
+        let file = dir.path().join("in.json");
+        std::fs::write(
+            &file,
+            r#"[{"n": "a", "o": true}, {"n": "b", "o": "false"}, {"n": "c", "o": "t"}]"#,
+        )
+        .unwrap();
+        let spec = json!({"format": "json", "delimiter": ",", "header": true, "file_columns": 2,
+            "empty_null": false,
+            "mapping": [
+                {"index": 0, "key": "n", "column": "name", "kind": "TEXT"},
+                {"index": 1, "key": "o", "column": "on_", "kind": "BOOLEAN"}]});
+        let done = call(
+            &path,
+            json!({"op": "import", "schema": "main", "table": "flags",
+                   "path": file.to_string_lossy(), "import": spec}),
+        )
+        .unwrap();
+        assert_eq!(done["imported"], 3);
+        let conn = Connection::open(&path).unwrap();
+        let read: Vec<i64> = conn
+            .prepare("SELECT on_ FROM flags ORDER BY name")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(read, vec![1, 0, 1]);
+    }
+
+    #[test]
     fn a_csv_in_windows_1252_is_imported_with_its_accents() {
         let (dir, path) = database();
         let csv = dir.path().join("excel.csv");
@@ -1162,6 +1348,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(note, "café");
+    }
+
+    #[test]
+    fn a_mistake_is_said_without_the_whole_statement_after_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a)").unwrap();
+        let said = clean(conn.execute_batch("CREATE TABLE t (b)").unwrap_err());
+        assert_eq!(said, "table t already exists");
+        let said = clean(conn.prepare("SELEC 1").unwrap_err());
+        assert!(
+            said.contains("syntax error") && !said.contains("offset"),
+            "{said}"
+        );
     }
 
     #[test]
@@ -1317,6 +1516,16 @@ mod tests {
             .any(|c| c.kind == ConstraintKind::Foreign
                 && c.definition.contains("REFERENCES \"customers\"")));
         assert_eq!(structure.indexes[0].name, "items_customer");
+        assert!(structure.extra.triggers.is_empty());
+        // A trigger, as it was written.
+        let trigger = "CREATE TRIGGER stamp AFTER INSERT ON customers BEGIN SELECT 1; END";
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!("{trigger};"))
+            .unwrap();
+        let c = call(&path, json!({"op": "structure", "table": "customers"})).unwrap();
+        let customers: Structure = serde_json::from_value(c["structure"].clone()).unwrap();
+        assert_eq!(customers.extra.triggers, vec![trigger.to_string()]);
         let c = call(&path, json!({"op": "structure", "table": "customers"})).unwrap();
         let customers: Structure = serde_json::from_value(c["structure"].clone()).unwrap();
         assert!(customers
@@ -1345,5 +1554,10 @@ mod tests {
         assert!(columns
             .iter()
             .any(|c| c.table == "customers" && c.name == "note"));
+        // The key is the one of the table.
+        assert!(columns
+            .iter()
+            .filter(|c| c.table == "customers")
+            .all(|c| c.key == (c.name == "id")));
     }
 }

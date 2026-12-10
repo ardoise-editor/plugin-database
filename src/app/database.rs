@@ -155,7 +155,8 @@ impl App {
             Some(found) => found,
             None => {
                 self.db_counter += 1;
-                let title = format!("{} {}", t!("db.result"), self.db_counter);
+                self.db_results += 1;
+                let title = format!("{} {}", t!("db.result"), self.db_results);
                 (
                     PathBuf::from(format!("db://{}/{title}", self.db_counter)),
                     title,
@@ -378,8 +379,64 @@ impl App {
                 .map(|span| text[span.start..span.end].to_string())
                 .collect();
         // The result and the log are shown where the console shows them.
+        let shown = self.db_show_console(false);
+        Task::batch([shown, self.db_run_statements(statements)])
+    }
+
+    /// Opens the console and asks the editor to show it: what is sent to it
+    /// (test data, a definition, a file) is in sight, and its button does
+    /// not need two clicks after.
+    /// `pick`: without a data source chosen, the first one is taken (not
+    /// for a file to run: it runs only where the user said).
+    pub(super) fn db_show_console(&mut self, pick: bool) -> Task<Message> {
+        let was_open = self.db.console.open;
         self.db.console.open = true;
-        self.db_run_statements(statements)
+        // One tool panel at the bottom.
+        self.plugin_bottom_yield();
+        if pick && self.db.console.connection.is_none() {
+            let first = self.db.connections.first().map(|c| c.id);
+            self.db.use_console_connection(first);
+        }
+        // Opened: on the data source last worked in (a table of DuckDB in
+        // front, the console is DuckDB's), unless it is busy on its own.
+        let last = self
+            .db
+            .last_conn
+            .filter(|id| self.db.connection(*id).is_some());
+        if let Some(last) =
+            last.filter(|id| pick && !was_open && Some(*id) != self.db.console.connection)
+        {
+            if self.db_console_busy().is_none() {
+                self.db.console.database.clear();
+                self.db.console.in_transaction = false;
+                self.db.use_console_connection(Some(last));
+            }
+        }
+        if self.db.driver == Driver::Unknown {
+            return Task::batch([self.db_probe_driver(), self.db_console_catalog()]);
+        }
+        self.db_console_catalog()
+    }
+
+    /// Puts the console on a connection and a database (what is sent to it
+    /// is written for them). A console busy on another stays, and says why.
+    pub(super) fn db_console_to(&mut self, conn: u64, database: String) -> Task<Message> {
+        self.db.last_conn = Some(conn);
+        let on = self.db_message(DbMsg::ConsoleConnection(conn));
+        let into = self.db_message(DbMsg::ConsoleDatabase(database));
+        Task::batch([on, into])
+    }
+
+    /// The tables and columns of the console's data source, read if they are
+    /// not (it was not opened in the tree): the completion knows them. Never
+    /// asks a password for that.
+    pub(super) fn db_console_catalog(&mut self) -> Task<Message> {
+        match self.db.console.connection {
+            Some(id) if !self.db.trees.contains_key(&id) && self.db.params(id).is_some() => {
+                self.db_load_tree(id)
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Why the console can't move to another connection or database now:
@@ -577,7 +634,37 @@ impl App {
         self.db_counter += 1;
         let path = PathBuf::from(format!("db://{}/{}", self.db_counter, title));
         let key = (conn, database.clone(), schema.clone(), table.clone());
+        // A table of the name of one already open elsewhere says where it is
+        // from: two tabs `customers` could not be told apart.
+        let shown = |t: &TableTab| {
+            if t.title.is_empty() {
+                t.table.clone()
+            } else {
+                t.title.clone()
+            }
+        };
+        let namesakes: Vec<&TableTab> = self
+            .db_tabs
+            .values()
+            .filter(|t| shown(t) == table && t.query.is_none())
+            .collect();
+        let named = if namesakes.iter().any(|t| t.conn != conn) {
+            let source = self
+                .db
+                .connection(conn)
+                .map(|c| c.label())
+                .unwrap_or_default();
+            format!("{table} · {source}")
+        } else if namesakes
+            .iter()
+            .any(|t| t.schema != schema || t.database != database)
+        {
+            format!("{schema}.{table}")
+        } else {
+            String::new()
+        };
         let mut tab = TableTab::new(conn, database, schema, table, self.db.page_size);
+        tab.title = named;
         tab.dialect = self
             .db
             .connection(conn)
@@ -860,6 +947,15 @@ impl App {
             }
             DbMsg::Picked(picked) => {
                 self.db.tree_picked = Some(picked.clone());
+                self.db.last_conn = Some(match &picked {
+                    database::Picked::Connection(id)
+                    | database::Picked::Database(id, ..)
+                    | database::Picked::Schema(id, ..)
+                    | database::Picked::Table(id, ..)
+                    | database::Picked::Routine(id, ..)
+                    | database::Picked::Sequence(id, ..)
+                    | database::Picked::Type(id, ..) => *id,
+                });
                 match picked {
                     database::Picked::Table(id, database, schema, table, _) => {
                         self.db_message(DbMsg::OpenTable(id, database, schema, table))
@@ -873,6 +969,10 @@ impl App {
                     database::Picked::Schema(id, database, schema) => {
                         self.db_message(DbMsg::Toggle(format!("{id}/{database}/{schema}")))
                     }
+                    // Their lines send what they do; only their menu picks them.
+                    database::Picked::Routine(..)
+                    | database::Picked::Sequence(..)
+                    | database::Picked::Type(..) => Task::none(),
                 }
             }
             DbMsg::Toggle(key) => {
@@ -951,6 +1051,8 @@ impl App {
                         },
                     );
                 }
+                // A copy going there: its database and schema, now known.
+                self.db_copy_fit();
                 // The columns of the tables come for the completion of queries.
                 let columns = match (read_columns, self.db.params(id)) {
                     (true, Some(params)) => Task::perform(
@@ -1170,6 +1272,12 @@ impl App {
             | DbMsg::HealthRun(_)
             | DbMsg::HealthRan(_)
             | DbMsg::HealthToConsole(_)
+            | DbMsg::ObjectToConsole(..)
+            | DbMsg::CopyText(_)
+            | DbMsg::CopyName(..)
+            | DbMsg::TableSql(..)
+            | DbMsg::TableSqlRead(..)
+            | DbMsg::ShowText(..)
             | DbMsg::ImportOpen(..)
             | DbMsg::ImportStructure(_)
             | DbMsg::ImportPick
@@ -1467,6 +1575,8 @@ impl App {
                     tab.pending = grid::Pending::default();
                     tab.editing = None;
                     tab.notice = None;
+                    // Nothing is left to show.
+                    tab.preview = false;
                 }
                 Task::none()
             }
@@ -1519,6 +1629,8 @@ impl App {
                     Ok(_) => {
                         tab.pending = grid::Pending::default();
                         tab.notice = None;
+                        // What it showed has run: nothing is left to show.
+                        tab.preview = false;
                         // What the table is now.
                         let offset = tab.offset();
                         Task::batch([log, self.db_load_rows(path, offset)])
@@ -1533,6 +1645,9 @@ impl App {
             DbMsg::GridMenu(path, action, row, col) => self.db_grid_menu(path, &action, row, col),
             DbMsg::Select(path, row, col) => {
                 self.db.console.editor_focused = false;
+                if let Some(conn) = self.db_tabs.get(&path).map(|t| t.conn) {
+                    self.db.last_conn = Some(conn);
+                }
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
                     // A click elsewhere ends what was typed.
                     if tab
@@ -1555,22 +1670,17 @@ impl App {
                 }
                 Task::none()
             }
+            DbMsg::ShowConsole => self.db_show_console(true),
+            DbMsg::RestoreTab(id) => match self.restore_tab(&id) {
+                Some(task) => task,
+                None => Task::effect(super::Effect::CloseTab(id)),
+            },
             DbMsg::ToggleConsole => {
-                let console = &mut self.db.console;
-                console.open = !console.open;
-                if console.open {
-                    // One tool panel at the bottom.
-                    self.plugin_bottom_yield();
-                    if self.db.console.connection.is_none() {
-                        let first = self.db.connections.first().map(|c| c.id);
-                        self.db.use_console_connection(first);
-                    }
-                    if self.db.driver == Driver::Unknown {
-                        return self.db_probe_driver();
-                    }
-                } else {
-                    console.save();
+                if !self.db.console.open {
+                    return self.db_show_console(true);
                 }
+                self.db.console.open = false;
+                self.db.console.save();
                 Task::none()
             }
             DbMsg::ConsoleTab(tab) => {
@@ -1590,7 +1700,7 @@ impl App {
                     self.db.console.in_transaction = false;
                 }
                 self.db.use_console_connection(Some(id));
-                Task::none()
+                self.db_console_catalog()
             }
             DbMsg::ConsoleDatabase(name) => {
                 if self.db.console.database != name {
@@ -1631,16 +1741,7 @@ impl App {
                     return Task::none();
                 }
                 let dialect = self.db.console.dialect;
-                let prefix = match (dialect, analyze) {
-                    (database::protocol::Dialect::Postgres, true) => "EXPLAIN (ANALYZE, BUFFERS) ",
-                    (
-                        database::protocol::Dialect::Mysql | database::protocol::Dialect::Duckdb,
-                        true,
-                    ) => "EXPLAIN ANALYZE ",
-                    // SQLite measures nothing: its plan is all there is.
-                    (database::protocol::Dialect::Sqlite, _) => "EXPLAIN QUERY PLAN ",
-                    (_, false) => "EXPLAIN ",
-                };
+                let prefix = database::plan::prefix(dialect, analyze);
                 let statements = statements
                     .into_iter()
                     .map(|s| format!("{prefix}{s}"))
@@ -1700,10 +1801,16 @@ impl App {
                     None => Task::none(),
                 };
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
-                    tab.notice = Some(match done.result {
-                        Ok(file) => t!("db.exported", path = file.as_str()).to_string(),
-                        Err(error) => error,
-                    });
+                    match done.result {
+                        Ok(file) => {
+                            tab.done = Some(t!("db.exported", path = file.as_str()).to_string());
+                            tab.notice = None;
+                        }
+                        Err(error) => {
+                            tab.notice = Some(error);
+                            tab.done = None;
+                        }
+                    }
                 }
                 log
             }
@@ -1777,6 +1884,7 @@ impl App {
             | DbMsg::ShowDiagram(..)
             | DbMsg::DiagramLoaded(..)
             | DbMsg::CopyDiagram
+            | DbMsg::PlanToggle(_)
             | DbMsg::OpenRelated(..)) => self.db_tree_message(msg),
             DbMsg::Altered(altered) => self.admin_altered(*altered),
             DbMsg::ClearLog => {
@@ -1791,6 +1899,7 @@ impl App {
                     console.editor = crate::text_editor::Content::with_text(&text);
                     console.editor.move_to(cursor);
                     console.error_mark = None;
+                    console.reveal = None;
                 }
                 self.db.console.editor_focused = true;
                 Task::none()
@@ -1990,12 +2099,19 @@ impl App {
                                     .map(|r| r.affected)
                                     .sum();
                                 let shown = ran.results.iter().filter(|r| r.has_rows).count();
-                                let mut said =
+                                let mut said = if ran.results.len() == 1 {
+                                    t!("db.console_done_one", ms = ms)
+                                } else {
                                     t!("db.console_done", n = ran.results.len(), ms = ms)
-                                        .to_string();
+                                }
+                                .to_string();
                                 if affected > 0 {
                                     said.push(' ');
-                                    said.push_str(&t!("db.console_changed", n = affected));
+                                    said.push_str(&if affected == 1 {
+                                        t!("db.console_changed_one")
+                                    } else {
+                                        t!("db.console_changed", n = affected)
+                                    });
                                 }
                                 if shown > 10 {
                                     said.push(' ');
@@ -2005,18 +2121,36 @@ impl App {
                             }
                         });
                         // A SELECT shows its rows in a tab, like a table does;
-                        // the rest says what it did in the log.
+                        // the rest says what it did in the log. A plan shows
+                        // as a tree, in a tab of its own.
+                        let dialect = self.db.console.dialect;
+                        let mut plans = Vec::new();
                         for result in ran.results.iter().filter(|r| r.has_rows).take(10) {
-                            tasks.push(self.db_open_result(conn, result));
+                            match database::plan::read(dialect, result) {
+                                Some(plan) => plans.push(plan),
+                                None => tasks.push(self.db_open_result(conn, result)),
+                            }
+                        }
+                        if !plans.is_empty() {
+                            let view = database::plan::PlanView {
+                                plans,
+                                folded: Default::default(),
+                            };
+                            let title = crate::ui::plan_title(&view);
+                            self.plan = Some(view);
+                            tasks.push(Task::effect(super::Effect::OpenTab(
+                                crate::ui::PLAN.into(),
+                                title,
+                            )));
                         }
                         if let (Some((index, _)), Some(position)) = (&ran.failed, ran.position) {
                             if let Some(sql) = self.db.console.running_sql.get(*index).cloned() {
                                 self.db.console.mark_error(&sql, position);
                             }
                         }
-                        if ran.failed.is_some() {
-                            self.db.console.tab = database::console::ConsoleTab::Log;
-                        }
+                        // A failure stays in sight where it was typed: the
+                        // statement marked in the editor, the error said
+                        // under it (the log keeps it too).
                     }
                 }
                 Task::batch(tasks)
@@ -2084,6 +2218,7 @@ impl App {
             DbMsg::DismissNotice(path) => {
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
                     tab.notice = None;
+                    tab.done = None;
                 }
                 Task::none()
             }

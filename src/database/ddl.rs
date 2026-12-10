@@ -138,7 +138,10 @@ pub fn portable(s: &Structure) -> Structure {
             .default
             .as_deref()
             .is_some_and(|d| d.starts_with("nextval("));
-        let whole = matches!(c.kind.as_str(), "integer" | "bigint" | "smallint");
+        let whole = matches!(
+            c.kind.to_lowercase().as_str(),
+            "integer" | "bigint" | "smallint"
+        );
         if from_sequence {
             c.default = None;
             if whole && !c.generated {
@@ -154,12 +157,28 @@ pub fn portable(s: &Structure) -> Structure {
 }
 
 /// The statements that make a copy of a table: a schema if it is missing, the
-/// table, then its indexes (named after the new table) and comments.
-pub fn copy_statements(schema: &str, table: &str, s: &Structure) -> Vec<String> {
+/// table, then its indexes (named after the new table) and comments. A table
+/// of PostgreSQL copied to PostgreSQL is made as it is; from or to another
+/// system, as the system it goes to writes it (see [`ported`]).
+pub fn copy_statements(
+    from: Dialect,
+    to: Dialect,
+    schema: &str,
+    table: &str,
+    s: &Structure,
+) -> Vec<String> {
+    if from != Dialect::Postgres || to != Dialect::Postgres {
+        return copy_statements_in(from, to, schema, table, s);
+    }
     let mut structure = portable(s);
     // An index is made again for the new table, under a name of its own.
     for index in &mut structure.indexes {
         index.definition = rename_index(&index.definition, schema, table);
+    }
+    // So do the constraints: the index of a key has their name, which the
+    // table copied in its own schema has already.
+    for constraint in &mut structure.constraints {
+        constraint.name = limited(format!("{table}_{}", constraint.name));
     }
     let text = table_ddl(schema, table, &structure);
     let mut out = vec![format!(
@@ -172,6 +191,526 @@ pub fn copy_statements(schema: &str, table: &str, s: &Structure) -> Vec<String> 
             .map(|span| text[span.start..span.end].to_string()),
     );
     out
+}
+
+/// What a type is, to write it in another system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Integer,
+    Boolean,
+    Number,
+    Text,
+    Date,
+    Time,
+    Stamp,
+    Binary,
+    Json,
+    Other,
+}
+
+/// A type of a column of `from` as `to` writes it, and what it is: a type
+/// `to` does not know becomes the nearest of its own. `keyed`: the column is
+/// in a key or an index (MySQL keys no text without a length).
+pub fn ported_kind(kind: &str, from: Dialect, to: Dialect, keyed: bool) -> (String, Family) {
+    let lower = kind.trim().to_lowercase();
+    // `varchar(40)`, `int(11) unsigned`, `timestamp(6) with time zone`.
+    let (args, rest) = match (lower.find('('), lower.find(')')) {
+        (Some(open), Some(close)) if open < close => (
+            lower[open..=close].to_string(),
+            format!("{} {}", &lower[..open], &lower[close + 1..]),
+        ),
+        _ => (String::new(), lower.clone()),
+    };
+    let unsigned = rest.contains("unsigned");
+    let array = rest.trim_end().ends_with("[]");
+    let base = rest
+        .replace("unsigned", "")
+        .replace("zerofill", "")
+        .replace("[]", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let family = match base.as_str() {
+        _ if array => Family::Other,
+        "tinyint" if args == "(1)" && from == Dialect::Mysql => Family::Boolean,
+        "smallint" | "int2" | "smallserial" | "tinyint" | "int1" | "utinyint" | "integer"
+        | "int" | "int4" | "serial" | "mediumint" | "usmallint" | "bigint" | "int8"
+        | "bigserial" | "uinteger" | "ubigint" | "hugeint" | "uhugeint" | "year" => Family::Integer,
+        "boolean" | "bool" | "logical" => Family::Boolean,
+        "bit" if args.is_empty() || args == "(1)" => Family::Boolean,
+        "real" | "float4" | "float" | "double precision" | "double" | "float8" | "numeric"
+        | "decimal" | "dec" | "money" => Family::Number,
+        "character varying" | "varchar" | "nvarchar" | "character" | "char" | "bpchar"
+        | "nchar" | "text" | "tinytext" | "mediumtext" | "longtext" | "clob" | "string"
+        | "citext" | "name" | "enum" | "set" | "" => Family::Text,
+        "date" => Family::Date,
+        "time" | "time without time zone" | "timetz" | "time with time zone" => Family::Time,
+        "timestamp"
+        | "timestamp without time zone"
+        | "datetime"
+        | "timestamptz"
+        | "timestamp with time zone"
+        | "timestamp_s"
+        | "timestamp_ms"
+        | "timestamp_ns" => Family::Stamp,
+        "bytea" | "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary"
+        | "bytes" => Family::Binary,
+        "json" | "jsonb" => Family::Json,
+        _ => Family::Other,
+    };
+    if from == to {
+        return (kind.trim().to_string(), family);
+    }
+    let zoned = base.contains("with time zone") || base == "timestamptz" || base == "timetz";
+    let sized = |name: &str| format!("{name}{args}");
+    let written = match (family, to) {
+        // SQLite keeps any number of a row as INTEGER: the key that numbers
+        // the rows is one.
+        (Family::Integer, Dialect::Sqlite) => "INTEGER".to_string(),
+        (Family::Integer, _) => {
+            // From SQLite, an integer is 64 bits; an unsigned one needs the
+            // next size up.
+            let wide = match base.as_str() {
+                "tinyint" | "int1" | "utinyint" if unsigned || base == "utinyint" => "smallint",
+                "tinyint" | "int1" | "smallint" | "int2" | "smallserial" | "year" => {
+                    if unsigned || base == "usmallint" {
+                        "integer"
+                    } else {
+                        "smallint"
+                    }
+                }
+                "usmallint" | "mediumint" => "integer",
+                "integer" | "int" | "int4" | "serial" if from == Dialect::Sqlite => "bigint",
+                "integer" | "int" | "int4" | "serial" if unsigned => "bigint",
+                "integer" | "int" | "int4" | "serial" => "integer",
+                "uinteger" => "bigint",
+                "bigint" | "int8" | "bigserial" if !unsigned => "bigint",
+                "hugeint" | "uhugeint" => "numeric(39)",
+                _ => "numeric(20)",
+            };
+            match (to, wide) {
+                (Dialect::Mysql, "numeric(39)") => "DECIMAL(39,0)".to_string(),
+                (Dialect::Mysql, "numeric(20)") => "DECIMAL(20,0)".to_string(),
+                (Dialect::Duckdb, "numeric(39)") => "HUGEINT".to_string(),
+                (Dialect::Duckdb, "numeric(20)") => "UBIGINT".to_string(),
+                (Dialect::Postgres, wide) => wide.to_string(),
+                (_, wide) => wide.to_uppercase(),
+            }
+        }
+        (Family::Boolean, Dialect::Postgres) => "boolean".to_string(),
+        (Family::Boolean, _) => "BOOLEAN".to_string(),
+        (Family::Number, _) => {
+            // A REAL of SQLite has 8 bytes, a FLOAT of MySQL 4.
+            let double = matches!(base.as_str(), "double precision" | "double" | "float8")
+                || (base == "float" && from != Dialect::Mysql)
+                || (base == "real" && from == Dialect::Sqlite);
+            let single = !double && matches!(base.as_str(), "real" | "float4" | "float");
+            match to {
+                Dialect::Postgres if double => "double precision".to_string(),
+                Dialect::Postgres if single => "real".to_string(),
+                Dialect::Postgres => sized("numeric"),
+                Dialect::Mysql if double => "DOUBLE".to_string(),
+                Dialect::Mysql if single => "FLOAT".to_string(),
+                // Without a precision, MySQL keeps no decimals.
+                Dialect::Mysql if args.is_empty() => "DECIMAL(65,30)".to_string(),
+                Dialect::Mysql => sized("DECIMAL"),
+                Dialect::Sqlite if double || single => "REAL".to_string(),
+                Dialect::Sqlite => sized("NUMERIC"),
+                Dialect::Duckdb if double => "DOUBLE".to_string(),
+                Dialect::Duckdb if single => "REAL".to_string(),
+                Dialect::Duckdb if args.is_empty() => "DECIMAL(38,10)".to_string(),
+                Dialect::Duckdb => sized("DECIMAL"),
+            }
+        }
+        (Family::Text, _) => {
+            let fixed = matches!(base.as_str(), "character" | "char" | "bpchar" | "nchar");
+            let varying = matches!(base.as_str(), "character varying" | "varchar" | "nvarchar");
+            let length = !args.is_empty() && (fixed || varying);
+            match to {
+                Dialect::Postgres if length && fixed => sized("char"),
+                Dialect::Postgres if length => sized("varchar"),
+                Dialect::Postgres => "text".to_string(),
+                Dialect::Mysql if length && fixed => sized("CHAR"),
+                Dialect::Mysql if length => sized("VARCHAR"),
+                Dialect::Mysql if keyed => "VARCHAR(255)".to_string(),
+                Dialect::Mysql => "LONGTEXT".to_string(),
+                Dialect::Sqlite if length => sized("VARCHAR"),
+                Dialect::Sqlite => "TEXT".to_string(),
+                Dialect::Duckdb => "VARCHAR".to_string(),
+            }
+        }
+        (Family::Date, Dialect::Postgres) => "date".to_string(),
+        (Family::Date, _) => "DATE".to_string(),
+        (Family::Time, Dialect::Postgres) => "time".to_string(),
+        (Family::Time, Dialect::Mysql) => "TIME(6)".to_string(),
+        (Family::Time, _) => "TIME".to_string(),
+        (Family::Stamp, Dialect::Postgres) if zoned => "timestamptz".to_string(),
+        (Family::Stamp, Dialect::Postgres) => "timestamp".to_string(),
+        (Family::Stamp, Dialect::Mysql) => "DATETIME(6)".to_string(),
+        (Family::Stamp, Dialect::Sqlite) => "DATETIME".to_string(),
+        (Family::Stamp, Dialect::Duckdb) if zoned => "TIMESTAMPTZ".to_string(),
+        (Family::Stamp, Dialect::Duckdb) => "TIMESTAMP".to_string(),
+        (Family::Binary, Dialect::Postgres) => "bytea".to_string(),
+        (Family::Binary, Dialect::Mysql) if keyed => "VARBINARY(255)".to_string(),
+        (Family::Binary, Dialect::Mysql) => "LONGBLOB".to_string(),
+        (Family::Binary, _) => "BLOB".to_string(),
+        (Family::Json, Dialect::Postgres) => "jsonb".to_string(),
+        (Family::Json, Dialect::Mysql) => "JSON".to_string(),
+        (Family::Json, Dialect::Sqlite) => "TEXT".to_string(),
+        (Family::Json, Dialect::Duckdb) => "VARCHAR".to_string(),
+        // An array, a range, an address…: kept as text.
+        (Family::Other, Dialect::Postgres) if array && from == Dialect::Duckdb => {
+            kind.trim().to_string()
+        }
+        (Family::Other, Dialect::Postgres) => "text".to_string(),
+        (Family::Other, Dialect::Mysql) if keyed => "VARCHAR(255)".to_string(),
+        (Family::Other, Dialect::Mysql) => "LONGTEXT".to_string(),
+        (Family::Other, Dialect::Sqlite) => "TEXT".to_string(),
+        (Family::Other, Dialect::Duckdb) => "VARCHAR".to_string(),
+    };
+    (written, family)
+}
+
+/// A default of `from` as `to` writes it; none when it is an expression of
+/// `from` alone (a function of its own).
+pub fn ported_default(
+    default: &str,
+    from: Dialect,
+    to: Dialect,
+    family: Family,
+    kind: &str,
+) -> Option<String> {
+    let raw = default.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    let number =
+        regex::Regex::new(r"^\(*-?\d+(\.\d+)?([eE][-+]?\d+)?\)*$").expect("a valid pattern");
+    // `'abc'::character varying`, `(0)::numeric`: the value without its cast.
+    let cast =
+        regex::Regex::new(r"::[a-zA-Z_][\w ]*(\([\d, ]*\))?(\[\])?").expect("a valid pattern");
+    let value = if from == Dialect::Postgres || from == Dialect::Duckdb {
+        cast.replace_all(raw, "").trim().to_string()
+    } else {
+        raw.to_string()
+    };
+    let upper = value.to_uppercase();
+    let clock = match upper.trim_end_matches("()") {
+        "NOW"
+        | "CURRENT_TIMESTAMP"
+        | "TRANSACTION_TIMESTAMP"
+        | "LOCALTIMESTAMP"
+        | "GET_CURRENT_TIMESTAMP" => Some("CURRENT_TIMESTAMP"),
+        "CURRENT_DATE" | "CURDATE" => Some("CURRENT_DATE"),
+        "CURRENT_TIME" | "CURTIME" | "LOCALTIME" => Some("CURRENT_TIME"),
+        // `CURRENT_TIMESTAMP(6)`.
+        _ if upper.starts_with("CURRENT_TIMESTAMP(") => Some("CURRENT_TIMESTAMP"),
+        _ => None,
+    };
+    let literal = |text: &str| quote_literal_in(to, text);
+    let plain = if family == Family::Boolean {
+        let unquoted = value.trim_matches(|c| c == '\'' || c == '(' || c == ')');
+        match unquoted.to_lowercase().as_str() {
+            "1" | "true" | "t" | "b'1'" => "TRUE".to_string(),
+            "0" | "false" | "f" | "b'0'" => "FALSE".to_string(),
+            _ => return None,
+        }
+    } else if let Some(clock) = clock {
+        clock.to_string()
+    } else if from == Dialect::Mysql {
+        // MySQL says the value, not how it is written.
+        if number.is_match(&value) && matches!(family, Family::Integer | Family::Number) {
+            value.clone()
+        } else {
+            literal(&value)
+        }
+    } else if number.is_match(&value) {
+        value.trim_matches(|c| c == '(' || c == ')').to_string()
+    } else if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2 {
+        literal(&value[1..value.len() - 1].replace("''", "'"))
+    } else if from == to {
+        return Some(raw.to_string());
+    } else {
+        return None;
+    };
+    if to != Dialect::Mysql {
+        return Some(plain);
+    }
+    // MySQL takes no plain default on a text, and a clock of the precision
+    // of the column.
+    let precision = kind
+        .find('(')
+        .map(|at| kind[at..].to_string())
+        .unwrap_or_default();
+    Some(match (family, plain.as_str()) {
+        (Family::Stamp, "CURRENT_TIMESTAMP") => format!("CURRENT_TIMESTAMP{precision}"),
+        (_, "CURRENT_DATE" | "CURRENT_TIME") => format!("({plain})"),
+        (Family::Text | Family::Binary | Family::Json | Family::Other, _) => format!("({plain})"),
+        _ => plain,
+    })
+}
+
+/// A condition written with the quotes of `to`: a name between `"` or `` ` ``
+/// is quoted again, a text stays as it is.
+fn requoted(expr: &str, to: Dialect) -> String {
+    // MySQL writes the character set of a text before it: `_utf8mb4'a'`.
+    let charset = regex::Regex::new(r"_[a-z0-9]+'").expect("a valid pattern");
+    let expr = charset.replace_all(expr, "'");
+    let mut out = String::new();
+    let mut chars = expr.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                out.push(c);
+                while let Some(d) = chars.next() {
+                    out.push(d);
+                    if d == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            out.push(chars.next().unwrap_or('\''));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '"' | '`' => {
+                let mut name = String::new();
+                while let Some(d) = chars.next() {
+                    if d == c {
+                        if chars.peek() == Some(&c) {
+                            name.push(chars.next().unwrap_or(c));
+                        } else {
+                            break;
+                        }
+                    } else {
+                        name.push(d);
+                    }
+                }
+                out.push_str(&quote_ident_in(to, &name));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The names in the parentheses of a key or an index (`PRIMARY KEY (a, b)`,
+/// `CREATE INDEX i ON t (a)`), unquoted; none when one is not a name
+/// (`lower(a)`).
+fn key_columns(definition: &str) -> Option<Vec<String>> {
+    let definition = definition.replace('`', "\"");
+    let start = definition.find(" ON ").unwrap_or_default();
+    let open = start + definition[start..].find('(')?;
+    let mut depth = 0;
+    let mut close = None;
+    for (i, c) in definition[open..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inner = &definition[open + 1..close?];
+    let mut names = Vec::new();
+    for part in super::designer::split_top(inner) {
+        // `"a" DESC`, `a ASC`: the name.
+        let name = part
+            .strip_suffix(" DESC")
+            .or_else(|| part.strip_suffix(" ASC"))
+            .unwrap_or(&part)
+            .trim();
+        let unquoted = name.trim_matches('"');
+        if unquoted.is_empty() || unquoted.contains(['(', ')', ' ']) && !name.starts_with('"') {
+            return None;
+        }
+        names.push(unquoted.replace("\"\"", "\""));
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// The statements of [`copy_statements`] for a copy from or to a system that
+/// is not PostgreSQL: the types, defaults and conditions are written for
+/// `to`; an index on an expression, a comment where `to` has none, and what
+/// [`portable`] leaves out are not copied.
+fn copy_statements_in(
+    from: Dialect,
+    to: Dialect,
+    schema: &str,
+    table: &str,
+    s: &Structure,
+) -> Vec<String> {
+    let s = ported(from, to, s);
+    let q = |name: &str| quote_ident_in(to, name);
+    let name = format!("{}.{}", q(schema), q(table));
+    let primary: Vec<String> = s
+        .constraints
+        .iter()
+        .filter(|c| c.kind == ConstraintKind::Primary)
+        .find_map(|c| key_columns(&c.definition))
+        .unwrap_or_default();
+    // `(0)::numeric`: the value without its cast.
+    let cast =
+        regex::Regex::new(r"::[a-zA-Z_][\w ]*(\([\d, ]*\))?(\[\])?").expect("a valid pattern");
+    let mut parts = Vec::new();
+    for c in &s.columns {
+        let mut def = format!("{} {}", q(&c.name), c.kind);
+        if !c.nullable {
+            def.push_str(" NOT NULL");
+        }
+        if let Some(default) = &c.default {
+            def.push_str(&format!(" DEFAULT {default}"));
+        }
+        if !c.identity.is_empty() {
+            match to {
+                Dialect::Postgres => def.push_str(" GENERATED BY DEFAULT AS IDENTITY"),
+                // MySQL numbers only a column of a key.
+                Dialect::Mysql if primary.contains(&c.name) => def.push_str(" AUTO_INCREMENT"),
+                // SQLite numbers an INTEGER PRIMARY KEY; DuckDB, with a
+                // sequence only.
+                _ => {}
+            }
+        }
+        if to == Dialect::Mysql && !c.comment.trim().is_empty() {
+            def.push_str(&format!(
+                " COMMENT {}",
+                quote_literal_in(to, c.comment.trim())
+            ));
+        }
+        parts.push(def);
+    }
+    for c in &s.constraints {
+        let columns = |names: &[String]| names.iter().map(|n| q(n)).collect::<Vec<_>>().join(", ");
+        match c.kind {
+            ConstraintKind::Primary if !primary.is_empty() => {
+                parts.push(format!("PRIMARY KEY ({})", columns(&primary)));
+            }
+            ConstraintKind::Unique => {
+                if let Some(names) = key_columns(&c.definition) {
+                    parts.push(format!("UNIQUE ({})", columns(&names)));
+                }
+            }
+            ConstraintKind::Check => {
+                if let Some(at) = c.definition.find('(') {
+                    let condition = c.definition[at..].trim();
+                    let condition = match from {
+                        Dialect::Postgres | Dialect::Duckdb => {
+                            cast.replace_all(condition, "").to_string()
+                        }
+                        _ => condition.to_string(),
+                    };
+                    parts.push(format!("CHECK {}", requoted(&condition, to)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut create = format!("CREATE TABLE {name} (\n  {}\n)", parts.join(",\n  "));
+    if to == Dialect::Mysql && !s.comment.trim().is_empty() {
+        create.push_str(&format!(
+            " COMMENT = {}",
+            quote_literal_in(to, s.comment.trim())
+        ));
+    }
+    let mut out = Vec::new();
+    if to != Dialect::Sqlite {
+        out.push(format!("CREATE SCHEMA IF NOT EXISTS {}", q(schema)));
+    }
+    out.push(create);
+    for index in &s.indexes {
+        let Some(names) = key_columns(&index.definition) else {
+            continue;
+        };
+        let index_name = limited(format!("{table}_{}", index.name));
+        // SQLite puts the schema before the name of the index, not the table.
+        let (index_name, on) = if to == Dialect::Sqlite {
+            (format!("{}.{}", q(schema), q(&index_name)), q(table))
+        } else {
+            (q(&index_name), name.clone())
+        };
+        out.push(format!(
+            "CREATE {}INDEX {index_name} ON {on} ({})",
+            if index.unique { "UNIQUE " } else { "" },
+            names.iter().map(|n| q(n)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if matches!(to, Dialect::Postgres | Dialect::Duckdb) {
+        if !s.comment.trim().is_empty() {
+            out.push(format!(
+                "COMMENT ON TABLE {name} IS {}",
+                quote_literal(&s.comment)
+            ));
+        }
+        for c in s.columns.iter().filter(|c| !c.comment.trim().is_empty()) {
+            out.push(format!(
+                "COMMENT ON COLUMN {name}.{} IS {}",
+                q(&c.name),
+                quote_literal(&c.comment)
+            ));
+        }
+    }
+    out
+}
+
+/// A table of `from` to be made in `to` (see [`portable`]): its types and
+/// defaults as `to` writes them. A key of SQLite on one INTEGER column
+/// numbers the rows: it gets an identity.
+pub fn ported(from: Dialect, to: Dialect, s: &Structure) -> Structure {
+    let mut out = portable(s);
+    let mut keyed: Vec<String> = Vec::new();
+    for c in &out.constraints {
+        if matches!(c.kind, ConstraintKind::Primary | ConstraintKind::Unique) {
+            keyed.extend(key_columns(&c.definition).unwrap_or_default());
+        }
+    }
+    for i in &out.indexes {
+        keyed.extend(key_columns(&i.definition).unwrap_or_default());
+    }
+    let primary: Vec<String> = out
+        .constraints
+        .iter()
+        .filter(|c| c.kind == ConstraintKind::Primary)
+        .find_map(|c| key_columns(&c.definition))
+        .unwrap_or_default();
+    for c in &mut out.columns {
+        let rowid = from == Dialect::Sqlite
+            && primary.len() == 1
+            && primary[0] == c.name
+            && c.kind.eq_ignore_ascii_case("integer");
+        if rowid && to != Dialect::Sqlite {
+            c.identity = "d".to_string();
+        }
+        let (kind, family) = ported_kind(&c.kind, from, to, keyed.contains(&c.name));
+        // A number that numbers the rows has no default of its own; a column
+        // `from` computes is copied as its values.
+        c.default = if c.identity.is_empty() && !c.generated {
+            c.default
+                .as_deref()
+                .and_then(|d| ported_default(d, from, to, family, &kind))
+        } else {
+            None
+        };
+        c.kind = kind;
+        c.generated = false;
+    }
+    out
+}
+
+/// A name cut to the 63 bytes PostgreSQL keeps (MySQL keeps 64).
+fn limited(mut name: String) -> String {
+    if name.len() > 63 {
+        let mut cut = 63;
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        name.truncate(cut);
+    }
+    name
 }
 
 /// A `CREATE INDEX` that is for another table, under another name.
@@ -190,14 +729,7 @@ fn rename_index(definition: &str, schema: &str, table: &str) -> String {
     };
     // `schema.table`, or `table` alone when the schema is the default one.
     let old_index = unquote(&found[2]);
-    let mut name = format!("{table}_{old_index}");
-    if name.len() > 63 {
-        let mut cut = 63;
-        while !name.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        name.truncate(cut);
-    }
+    let name = limited(format!("{table}_{old_index}"));
     format!(
         "{}{} ON {}.{} {}",
         &found[1],
@@ -358,8 +890,158 @@ pub fn links(
     out
 }
 
+/// The name of a table as one types it: between quotes only when it has to
+/// be, without the schema in SQLite.
+pub fn typed_name(dialect: Dialect, schema: &str, name: &str) -> String {
+    let quoted = |n: &str| super::completion::quoted(n, dialect);
+    if dialect == Dialect::Sqlite || schema.is_empty() {
+        quoted(name)
+    } else {
+        format!("{}.{}", quoted(schema), quoted(name))
+    }
+}
+
+/// The statement that drops a trigger of a table, as its source writes it.
+pub fn drop_trigger(dialect: Dialect, schema: &str, table: &str, name: &str) -> String {
+    match dialect {
+        Dialect::Postgres => format!(
+            "DROP TRIGGER {} ON {};",
+            super::completion::quoted(name, dialect),
+            typed_name(dialect, schema, table)
+        ),
+        // A trigger of MySQL is in the schema, not on the table.
+        Dialect::Mysql => format!("DROP TRIGGER {};", typed_name(dialect, schema, name)),
+        _ => format!("DROP TRIGGER {};", super::completion::quoted(name, dialect)),
+    }
+}
+
+/// The parameter a column is given in a statement to fill in (`:name`): the
+/// console asks its value when the statement runs.
+fn param(column: &str) -> String {
+    let name: String = column
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(":{name}")
+}
+
+/// The columns a row is given when it is made: not those the server fills
+/// (generated, identity always, a sequence).
+fn filled(s: &Structure) -> Vec<&super::protocol::ColumnDef> {
+    s.columns
+        .iter()
+        .filter(|c| {
+            !c.generated
+                && c.identity != "a"
+                && !c.default.as_deref().is_some_and(|d| {
+                    d.starts_with("nextval(") || d.eq_ignore_ascii_case("auto_increment")
+                })
+        })
+        .collect()
+}
+
+/// The rows of a table, to start a query from.
+pub fn select_template(dialect: Dialect, schema: &str, table: &str) -> String {
+    format!(
+        "SELECT *\nFROM {}\nLIMIT 100;",
+        typed_name(dialect, schema, table)
+    )
+}
+
+/// A row to add, its values to fill in.
+pub fn insert_template(dialect: Dialect, schema: &str, table: &str, s: &Structure) -> String {
+    let name = typed_name(dialect, schema, table);
+    let columns = filled(s);
+    if columns.is_empty() {
+        return format!("INSERT INTO {name} DEFAULT VALUES;");
+    }
+    let names: Vec<String> = columns
+        .iter()
+        .map(|c| super::completion::quoted(&c.name, dialect))
+        .collect();
+    let values: Vec<String> = columns.iter().map(|c| param(&c.name)).collect();
+    format!(
+        "INSERT INTO {name} ({})\nVALUES ({});",
+        names.join(", "),
+        values.join(", ")
+    )
+}
+
+/// A row to change, found by its primary key (else a unique one, else all
+/// its columns).
+pub fn update_template(dialect: Dialect, schema: &str, table: &str, s: &Structure) -> String {
+    let key_of = |kind: ConstraintKind| {
+        s.constraints
+            .iter()
+            .filter(|c| c.kind == kind)
+            .find_map(|c| parse_constraint(kind, &c.definition))
+            // MySQL writes its names between backquotes.
+            .map(|p| {
+                list(&p.columns)
+                    .into_iter()
+                    .map(|k| k.trim_matches('`').to_string())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|k| !k.is_empty())
+    };
+    let keys = key_of(ConstraintKind::Primary)
+        .or_else(|| key_of(ConstraintKind::Unique))
+        .unwrap_or_else(|| s.columns.iter().map(|c| c.name.clone()).collect());
+    let assign = |c: &str| format!("{} = {}", super::completion::quoted(c, dialect), param(c));
+    let set: Vec<String> = s
+        .columns
+        .iter()
+        .filter(|c| !c.generated && !keys.contains(&c.name))
+        .map(|c| assign(&c.name))
+        .collect();
+    let set = if set.is_empty() {
+        keys.iter().map(|k| assign(k)).collect()
+    } else {
+        set
+    };
+    let condition: Vec<String> = keys.iter().map(|k| assign(k)).collect();
+    format!(
+        "UPDATE {}\nSET {}\nWHERE {};",
+        typed_name(dialect, schema, table),
+        set.join(",\n    "),
+        condition.join(" AND ")
+    )
+}
+
+/// The statement that makes a schema (in MySQL, a database), quoted as
+/// its system quotes.
+pub fn create_schema(dialect: super::protocol::Dialect, name: &str) -> String {
+    format!(
+        "CREATE SCHEMA {}",
+        super::protocol::quote_ident_in(dialect, name.trim())
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_schema_is_made_in_the_quotes_of_its_system() {
+        use super::super::protocol::Dialect;
+        assert_eq!(
+            super::create_schema(Dialect::Mysql, " essai "),
+            "CREATE SCHEMA `essai`"
+        );
+        assert_eq!(
+            super::create_schema(Dialect::Postgres, "Sales"),
+            "CREATE SCHEMA \"Sales\""
+        );
+        assert_eq!(
+            super::create_schema(Dialect::Duckdb, "s"),
+            "CREATE SCHEMA \"s\""
+        );
+    }
+
     use super::*;
     use crate::database::protocol::{ColumnDef, ConstraintDef, IndexDef};
 
@@ -373,6 +1055,76 @@ mod tests {
             generated: false,
             comment: String::new(),
         }
+    }
+
+    #[test]
+    fn a_table_gives_a_query_a_row_to_add_and_one_to_change_to_fill_in() {
+        let mut id = col("id", "integer", false);
+        id.default = Some("nextval('orders_id_seq'::regclass)".into());
+        let mut net = col("net", "numeric", true);
+        net.generated = true;
+        net.default = Some("total * 0.8".into());
+        let s = Structure {
+            columns: vec![
+                id,
+                col("customer_id", "integer", false),
+                col("Total Due", "numeric", true),
+                net,
+            ],
+            constraints: vec![ConstraintDef {
+                name: "orders_pkey".into(),
+                kind: ConstraintKind::Primary,
+                definition: "PRIMARY KEY (id)".into(),
+            }],
+            indexes: Vec::new(),
+            comment: String::new(),
+            referenced_by: Vec::new(),
+            extra: Default::default(),
+        };
+        let pg = Dialect::Postgres;
+        assert_eq!(
+            select_template(pg, "public", "orders"),
+            "SELECT *\nFROM public.orders\nLIMIT 100;"
+        );
+        // What the server fills (a sequence, a generated column) is left out;
+        // a name that needs quotes has them, its parameter is a plain word.
+        assert_eq!(
+            insert_template(pg, "public", "orders", &s),
+            "INSERT INTO public.orders (customer_id, \"Total Due\")\nVALUES (:customer_id, :total_due);"
+        );
+        // Found by its key, which is not changed.
+        assert_eq!(
+            update_template(pg, "public", "orders", &s),
+            "UPDATE public.orders\nSET customer_id = :customer_id,\n    \"Total Due\" = :total_due\nWHERE id = :id;"
+        );
+        // SQLite: no schema; MySQL: its quotes.
+        assert_eq!(
+            select_template(Dialect::Sqlite, "main", "Order"),
+            "SELECT *\nFROM \"Order\"\nLIMIT 100;"
+        );
+        assert_eq!(typed_name(Dialect::Mysql, "shop", "Order"), "shop.`Order`");
+        // A key of MySQL, between backquotes, is the same key.
+        let mysql = Structure {
+            constraints: vec![ConstraintDef {
+                name: "PRIMARY".into(),
+                kind: ConstraintKind::Primary,
+                definition: "PRIMARY KEY (`id`)".into(),
+            }],
+            ..s.clone()
+        };
+        assert!(
+            update_template(Dialect::Mysql, "shop", "orders", &mysql).ends_with("WHERE id = :id;")
+        );
+        // Without a key, the row is found by all its columns.
+        let keyless = Structure {
+            columns: vec![col("a", "text", true), col("b", "text", true)],
+            constraints: Vec::new(),
+            ..s.clone()
+        };
+        assert_eq!(
+            update_template(pg, "public", "t", &keyless),
+            "UPDATE public.t\nSET a = :a,\n    b = :b\nWHERE a = :a AND b = :b;"
+        );
     }
 
     fn structure() -> Structure {
@@ -553,7 +1305,7 @@ mod tests {
         assert_eq!(p.columns[0].identity, "d");
         assert_eq!(p.constraints.len(), 1);
         assert!(p.extra.triggers.is_empty());
-        let statements = copy_statements("copy", "new", &s);
+        let statements = copy_statements(Dialect::Postgres, Dialect::Postgres, "copy", "new", &s);
         assert_eq!(statements[0], "CREATE SCHEMA IF NOT EXISTS \"copy\"");
         assert!(statements[1].starts_with("CREATE TABLE \"copy\".\"new\" ("));
         assert!(statements[1].contains("\"id\" integer GENERATED BY DEFAULT AS IDENTITY NOT NULL"));
@@ -563,6 +1315,187 @@ mod tests {
         let mut always = s.clone();
         always.columns[1].identity = "a".into();
         assert_eq!(portable(&always).columns[1].identity, "d");
+    }
+
+    #[test]
+    fn a_table_copied_to_another_system_is_written_as_that_system_writes_it() {
+        use Dialect::*;
+        // Types: the nearest of the other system.
+        assert_eq!(
+            ported_kind("character varying(40)", Postgres, Mysql, false).0,
+            "VARCHAR(40)"
+        );
+        assert_eq!(ported_kind("text", Postgres, Mysql, false).0, "LONGTEXT");
+        assert_eq!(ported_kind("text", Postgres, Mysql, true).0, "VARCHAR(255)");
+        assert_eq!(
+            ported_kind("tinyint(1)", Mysql, Postgres, false),
+            ("boolean".into(), Family::Boolean)
+        );
+        assert_eq!(
+            ported_kind("int(11) unsigned", Mysql, Postgres, false).0,
+            "bigint"
+        );
+        assert_eq!(ported_kind("INTEGER", Sqlite, Postgres, false).0, "bigint");
+        assert_eq!(ported_kind("REAL", Sqlite, Mysql, false).0, "DOUBLE");
+        assert_eq!(ported_kind("real", Postgres, Mysql, false).0, "FLOAT");
+        assert_eq!(
+            ported_kind("timestamp with time zone", Postgres, Duckdb, false).0,
+            "TIMESTAMPTZ"
+        );
+        assert_eq!(
+            ported_kind("datetime", Mysql, Postgres, false).0,
+            "timestamp"
+        );
+        assert_eq!(
+            ported_kind("numeric", Postgres, Mysql, false).0,
+            "DECIMAL(65,30)"
+        );
+        assert_eq!(ported_kind("jsonb", Postgres, Sqlite, false).0, "TEXT");
+        assert_eq!(ported_kind("", Sqlite, Postgres, false).0, "text");
+        assert_eq!(ported_kind("text[]", Postgres, Mysql, false).0, "LONGTEXT");
+        // The same system keeps its type.
+        assert_eq!(
+            ported_kind("mediumtext", Mysql, Mysql, false).0,
+            "mediumtext"
+        );
+        // Defaults: without the casts of PostgreSQL, quoted where MySQL says
+        // only the value, a function of one system alone left out.
+        let d = |v: &str, from, to, family, kind: &str| ported_default(v, from, to, family, kind);
+        assert_eq!(
+            d(
+                "'a''b'::character varying",
+                Postgres,
+                Sqlite,
+                Family::Text,
+                "TEXT"
+            )
+            .as_deref(),
+            Some("'a''b'")
+        );
+        assert_eq!(
+            d("abc", Mysql, Postgres, Family::Text, "text").as_deref(),
+            Some("'abc'")
+        );
+        assert_eq!(
+            d("0.00", Mysql, Postgres, Family::Number, "numeric").as_deref(),
+            Some("0.00")
+        );
+        assert_eq!(
+            d("1", Mysql, Postgres, Family::Boolean, "boolean").as_deref(),
+            Some("TRUE")
+        );
+        assert_eq!(
+            d("now()", Postgres, Mysql, Family::Stamp, "DATETIME(6)").as_deref(),
+            Some("CURRENT_TIMESTAMP(6)")
+        );
+        assert_eq!(
+            d("'x'", Sqlite, Mysql, Family::Text, "LONGTEXT").as_deref(),
+            Some("('x')")
+        );
+        assert_eq!(
+            d(
+                "gen_random_uuid()",
+                Postgres,
+                Mysql,
+                Family::Other,
+                "CHAR(36)"
+            ),
+            None
+        );
+        assert_eq!(d("NULL", Mysql, Postgres, Family::Text, "text"), None);
+        // A condition with the quotes of the other system.
+        assert_eq!(
+            requoted("(`price` >= _utf8mb4'0')", Postgres),
+            "(\"price\" >= '0')"
+        );
+        assert_eq!(
+            requoted("(\"a b\" <> 'it''s \"x\"')", Mysql),
+            "(`a b` <> 'it''s \"x\"')"
+        );
+        // The whole table, from PostgreSQL to MySQL and SQLite.
+        let s = Structure {
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    kind: "integer".into(),
+                    nullable: false,
+                    default: Some("nextval('items_id_seq'::regclass)".into()),
+                    identity: String::new(),
+                    generated: false,
+                    comment: "the key".into(),
+                },
+                ColumnDef {
+                    name: "label".into(),
+                    kind: "text".into(),
+                    nullable: true,
+                    default: Some("'none'::text".into()),
+                    identity: String::new(),
+                    generated: false,
+                    comment: String::new(),
+                },
+            ],
+            constraints: vec![
+                ConstraintDef {
+                    name: "items_pkey".into(),
+                    kind: ConstraintKind::Primary,
+                    definition: "PRIMARY KEY (id)".into(),
+                },
+                ConstraintDef {
+                    name: "items_label_check".into(),
+                    kind: ConstraintKind::Check,
+                    definition: "CHECK ((length(label) > (0)::integer))".into(),
+                },
+            ],
+            indexes: vec![
+                IndexDef {
+                    name: "items_label".into(),
+                    definition: "CREATE INDEX items_label ON public.items USING btree (label)"
+                        .into(),
+                    unique: false,
+                },
+                IndexDef {
+                    name: "items_lower".into(),
+                    definition:
+                        "CREATE INDEX items_lower ON public.items USING btree (lower(label))".into(),
+                    unique: false,
+                },
+            ],
+            comment: String::new(),
+            ..Structure::default()
+        };
+        let mysql = copy_statements(Postgres, Mysql, "shop", "items", &s);
+        assert_eq!(mysql[0], "CREATE SCHEMA IF NOT EXISTS `shop`");
+        assert!(
+            mysql[1].contains("`id` INTEGER NOT NULL AUTO_INCREMENT COMMENT 'the key'"),
+            "{}",
+            mysql[1]
+        );
+        assert!(
+            mysql[1].contains("`label` VARCHAR(255) DEFAULT ('none')"),
+            "{}",
+            mysql[1]
+        );
+        assert!(
+            mysql[1].contains("CHECK ((length(label) > (0)))"),
+            "{}",
+            mysql[1]
+        );
+        // An index on an expression is not copied.
+        assert_eq!(
+            &mysql[2..],
+            ["CREATE INDEX `items_items_label` ON `shop`.`items` (`label`)"]
+        );
+        let sqlite = copy_statements(Postgres, Sqlite, "main", "items", &s);
+        assert!(sqlite[0].starts_with("CREATE TABLE \"main\".\"items\""));
+        assert!(
+            sqlite[0].contains("\"id\" INTEGER NOT NULL,"),
+            "{}",
+            sqlite[0]
+        );
+        assert_eq!(
+            sqlite[1],
+            "CREATE INDEX \"main\".\"items_items_label\" ON \"items\" (\"label\")"
+        );
     }
 
     #[test]

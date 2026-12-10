@@ -25,6 +25,16 @@ use crate::app::{App, Effect, Message, Window};
 use crate::database::DbMsg;
 
 pub const DIAGRAM: &str = "diagram";
+pub const PLAN: &str = "plan";
+
+/// The title of the tab of a plan: measured or only estimated.
+pub fn plan_title(view: &crate::database::plan::PlanView) -> String {
+    if view.measured() {
+        t!("db.plan_measured_title").to_string()
+    } else {
+        t!("db.plan_title").to_string()
+    }
+}
 /// The tabs of the windows of the tool (one each, open while it is).
 pub const DIALOG: &str = "connection";
 pub const DESIGNER: &str = "designer";
@@ -295,6 +305,8 @@ impl Ui {
                 id.to_string()
             }
             Some((id, TreeAction::Click)) => id.to_string(),
+            // No row of the plugin's trees has a box.
+            Some((_, TreeAction::Check)) => return None,
             None => event.text()?.to_string(),
         };
         match self.acts.get(&id)? {
@@ -320,6 +332,11 @@ struct Shared {
     state: Arc<Mutex<State>>,
     host: Host,
     runtime: Arc<tokio::runtime::Runtime>,
+    /// Held from drawing the panels to sending them: answers handled at the
+    /// same time on two threads (the numbers and the sessions of the health)
+    /// sent their drawings in any order, and the older one, sent last, stayed
+    /// on show until the next change.
+    drawing: Arc<Mutex<()>>,
 }
 
 fn lock(state: &Arc<Mutex<State>>) -> MutexGuard<'_, State> {
@@ -375,6 +392,10 @@ impl Shared {
 
     /// Draws the tree, the console and every tab of the plugin that is open.
     fn render(&self) {
+        // What is drawn later is sent later. Not held for the windows opened
+        // or closed after: the editor answers those, on the thread that
+        // could be waiting here.
+        let drawing = self.drawing.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = lock(&self.state);
         let dark = state.dark;
         // The windows of the tool are popins (the diagram, a tab), open while
@@ -442,10 +463,11 @@ impl Shared {
         for (id, dirty) in dirty {
             self.host.tab_dirty(&id, dirty);
         }
+        drop(drawing);
         // The windows are popins over the editor, but the diagram, which is
         // read and compared with the tables, stays a tab.
         for (id, title, (icon, subtitle)) in opens {
-            let _ = if id == DIAGRAM {
+            let _ = if id == DIAGRAM || id == PLAN {
                 self.host.open_tab(&id, title)
             } else {
                 self.host.open_dialog_with(&id, title, icon, subtitle)
@@ -464,19 +486,40 @@ pub fn window_head(app: &App, id: &str) -> (&'static str, String) {
     match id {
         DIALOG => ("database", t!("db.sub_dialog").to_string()),
         DESIGNER => ("table-2", t!("db.sub_designer").to_string()),
-        HEALTH => ("heart-pulse", t!("db.sub_health").to_string()),
+        HEALTH => {
+            // What each system tells: dead rows are PostgreSQL's.
+            let sub = match db.health.as_ref().map(|h| h.dialect) {
+                Some(crate::database::protocol::Dialect::Postgres) | None => t!("db.sub_health"),
+                Some(crate::database::protocol::Dialect::Duckdb) => t!("db.sub_health_rows"),
+                Some(_) => t!("db.sub_health_sizes"),
+            };
+            ("heart-pulse", sub.to_string())
+        }
         IMPORT => ("file-input", t!("db.sub_import").to_string()),
-        COPY => ("copy-plus", t!("db.sub_copy").to_string()),
+        COPY => ("copy", t!("db.sub_copy").to_string()),
         BACKUP if db.backup.as_ref().is_some_and(|b| b.restore) => {
             ("archive-restore", t!("db.sub_restore").to_string())
         }
         BACKUP => ("hard-drive-download", t!("db.sub_backup").to_string()),
-        TEXT if db.console.guard.is_some() => ("shield-question", t!("db.sub_guard").to_string()),
+        TEXT if db.console.guard.is_some() => ("triangle-alert", t!("db.sub_guard").to_string()),
         TEXT if db.compare.is_some() => ("git-compare", t!("db.sub_compare").to_string()),
         TEXT if db.search_all.is_some() => ("search", t!("db.sub_search_all").to_string()),
         TEXT if db.confirm.is_some() => ("trash-2", t!("db.sub_confirm").to_string()),
         TEXT if db.ssh_trust.is_some() => ("key-round", t!("db.sub_ssh").to_string()),
-        TEXT if db.new_schema.is_some() => ("folder-plus", t!("db.sub_schema").to_string()),
+        // In MySQL a schema is a database of the server.
+        TEXT if db.new_schema.is_some() => {
+            let mysql = db
+                .new_schema
+                .as_ref()
+                .and_then(|n| db.connection(n.conn))
+                .is_some_and(|c| c.dialect == crate::database::protocol::Dialect::Mysql);
+            let sub = if mysql {
+                t!("db.sub_schema_mysql")
+            } else {
+                t!("db.sub_schema")
+            };
+            ("folder-plus", sub.to_string())
+        }
         TEXT if db.links.is_some() => ("link", t!("db.sub_links").to_string()),
         _ => ("file", t!("db.sub_text").to_string()),
     }
@@ -494,9 +537,13 @@ fn windows(app: &App) -> Vec<(&'static str, String, bool)> {
     vec![
         (
             DIALOG,
+            // Named by the system picked, not always PostgreSQL.
             match &db.dialog {
-                Some(d) if d.editing.is_some() => t!("db.dialog_edit").to_string(),
-                _ => t!("db.dialog_new").to_string(),
+                Some(d) if d.editing.is_some() => {
+                    t!("db.dialog_edit", system = d.draft.dialect.label()).to_string()
+                }
+                Some(d) => t!("db.dialog_new", system = d.draft.dialect.label()).to_string(),
+                None => t!("db.dialog_new", system = "").to_string(),
             },
             db.dialog.is_some(),
         ),
@@ -548,7 +595,18 @@ fn windows(app: &App) -> Vec<(&'static str, String, bool)> {
                 || db.confirm.is_some()
                 || db.ssh_trust.is_some(),
         ),
-        (DIAGRAM, t!("db.diagram").to_string(), app.diagram.is_some()),
+        (
+            DIAGRAM,
+            app.diagram.as_ref().map_or_else(String::new, |d| {
+                t!("db.diagram_title", schema = d.title).to_string()
+            }),
+            app.diagram.is_some(),
+        ),
+        (
+            PLAN,
+            app.plan.as_ref().map(plan_title).unwrap_or_default(),
+            app.plan.is_some(),
+        ),
     ]
 }
 
@@ -562,6 +620,7 @@ fn window(ui: &mut Ui, app: &App, id: &str) -> Option<Node> {
         BACKUP => Some(admin::backup(ui, app.db.backup.as_ref()?)),
         TEXT => Some(admin::small(ui, &app.db)),
         DIAGRAM => Some(admin::diagram(ui, app.diagram.as_ref()?)),
+        PLAN => Some(admin::plan(ui, app.plan.as_ref()?)),
         _ => None,
     }
 }
@@ -577,6 +636,7 @@ fn window_of(id: &str) -> Option<Window> {
         BACKUP => Window::Backup,
         TEXT => Window::Text,
         DIAGRAM => Window::Diagram,
+        PLAN => Window::Plan,
         _ => return None,
     })
 }
@@ -615,9 +675,14 @@ impl Plugin for DbPlugin {
             .enable_all()
             .build()
             .expect("a runtime");
+        let mut app = App::new();
+        // The tables of the tabs the editor brings back.
+        if let Some(dir) = crate::fsutil::data_dir() {
+            app.keep_tabs_in(dir.join("tabs.json"));
+        }
         let shared = Shared {
             state: Arc::new(Mutex::new(State {
-                app: App::new(),
+                app,
                 panels: HashMap::new(),
                 open_tabs: Default::default(),
                 titles: Default::default(),
@@ -625,6 +690,7 @@ impl Plugin for DbPlugin {
             })),
             host: host.clone(),
             runtime: Arc::new(runtime),
+            drawing: Arc::new(Mutex::new(())),
         };
         self.shared = Some(shared.clone());
         shared.render();
@@ -698,7 +764,14 @@ impl Plugin for DbPlugin {
                 shared.dispatch(Message::Db(DbMsg::ToggleConsole));
                 return;
             }
-            // A tab the session kept, of a table no longer open: it goes.
+            // A tab the editor brought back from the last run: its table
+            // is opened in it again.
+            if state.app.kept_table(panel) {
+                drop(state);
+                shared.dispatch(Message::Db(DbMsg::RestoreTab(panel.to_string())));
+                return;
+            }
+            // A tab the session kept, of nothing known now: it goes.
             let known = panel == crate::TREE
                 || panel == crate::CONSOLE
                 || state.app.path_of(panel).is_some()
@@ -740,6 +813,7 @@ impl Plugin for DbPlugin {
                 let mut state = lock(&shared.state);
                 state.app.db_tabs.remove(&path);
                 state.app.tab_ids.remove(&path);
+                state.app.forget_tab(tab);
             }
             shared.render();
             return;

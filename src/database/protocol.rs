@@ -262,6 +262,22 @@ pub struct Request {
     pub tool: Option<ToolSpec>,
 }
 
+/// How a backup file is made: `pg_restore` reads the custom and tar formats,
+/// `psql` the SQL ones.
+pub fn backup_kind(path: &str) -> Result<&'static str, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut head = [0u8; 512];
+    let read = file.read(&mut head).map_err(|e| e.to_string())?;
+    if head[..read.min(5)] == *b"PGDMP" {
+        Ok("custom")
+    } else if read >= 262 && &head[257..262] == b"ustar" {
+        Ok("tar")
+    } else {
+        Ok("sql")
+    }
+}
+
 /// What `pg_dump`, `pg_restore` and `psql` are asked for.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -326,6 +342,9 @@ pub struct TableColumn {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
+    /// Part of the primary key of its table (the diagram marks it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key: bool,
 }
 
 /// A foreign key: the columns of a table that point to the columns of another.
@@ -439,22 +458,6 @@ pub struct Health {
     pub database_size: i64,
     pub tables: Vec<TableHealth>,
     pub indexes: Vec<IndexHealth>,
-}
-
-/// A size in bytes, as a person reads it.
-pub fn human_size(bytes: i64) -> String {
-    let mut value = bytes.max(0) as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < 4 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    if unit == 0 {
-        format!("{} B", bytes.max(0))
-    } else {
-        format!("{value:.1} {}", units[unit])
-    }
 }
 
 /// What the completion knows of a database besides its tree.
@@ -788,22 +791,35 @@ pub fn quote_literal(value: &str) -> String {
 
 /// A change as plain SQL with its values in place, for the log and the
 /// preview (what is run takes them as parameters).
-pub fn display_change(change: &Change, schema: &str, table: &str) -> String {
-    let target = format!("{}.{}", quote_ident(schema), quote_ident(table));
+pub fn display_change(change: &Change, dialect: Dialect, schema: &str, table: &str) -> String {
+    let q = |name: &str| quote_ident_in(dialect, name);
+    let lit = |value: &str| quote_literal_in(dialect, value);
+    let target = format!("{}.{}", q(schema), q(table));
     let mut key: Vec<String> = change
         .key
         .iter()
-        .map(|(c, v)| format!("{} = {}", quote_ident(c), quote_literal(v)))
+        .map(|(c, v)| {
+            // The place of a row: `ctid` in PostgreSQL, `rowid` elsewhere.
+            let c = if c == PLACE && dialect != Dialect::Postgres {
+                "rowid".to_string()
+            } else {
+                q(c)
+            };
+            format!("{c} = {}", lit(v))
+        })
         .collect();
     // A row found by its place: and it must still be what was read.
     for (column, value) in &change.original {
         key.push(match value {
-            Some(v) => format!(
-                "{}::text IS NOT DISTINCT FROM {}",
-                quote_ident(column),
-                quote_literal(v)
-            ),
-            None => format!("{} IS NULL", quote_ident(column)),
+            Some(v) => match dialect {
+                Dialect::Postgres => {
+                    format!("{}::text IS NOT DISTINCT FROM {}", q(column), lit(v))
+                }
+                Dialect::Mysql => format!("{} <=> {}", q(column), lit(v)),
+                Dialect::Sqlite => format!("{} IS {}", q(column), lit(v)),
+                Dialect::Duckdb => format!("{} IS NOT DISTINCT FROM {}", q(column), lit(v)),
+            },
+            None => format!("{} IS NULL", q(column)),
         });
     }
     match change.kind {
@@ -812,8 +828,8 @@ pub fn display_change(change: &Change, schema: &str, table: &str) -> String {
                 .set
                 .iter()
                 .map(|(c, v)| match v {
-                    Some(v) => format!("{} = {}", quote_ident(c), quote_literal(v)),
-                    None => format!("{} = NULL", quote_ident(c)),
+                    Some(v) => format!("{} = {}", q(c), lit(v)),
+                    None => format!("{} = NULL", q(c)),
                 })
                 .collect();
             format!(
@@ -827,11 +843,11 @@ pub fn display_change(change: &Change, schema: &str, table: &str) -> String {
             format!("INSERT INTO {target} DEFAULT VALUES")
         }
         ChangeKind::Insert => {
-            let columns: Vec<String> = change.set.iter().map(|(c, _)| quote_ident(c)).collect();
+            let columns: Vec<String> = change.set.iter().map(|(c, _)| q(c)).collect();
             let values: Vec<String> = change
                 .set
                 .iter()
-                .map(|(_, v)| v.as_deref().map_or("NULL".to_string(), quote_literal))
+                .map(|(_, v)| v.as_deref().map_or("NULL".to_string(), lit))
                 .collect();
             format!(
                 "INSERT INTO {target} ({}) VALUES ({})",
@@ -841,6 +857,10 @@ pub fn display_change(change: &Change, schema: &str, table: &str) -> String {
         }
     }
 }
+
+/// The name the app gives to the place of a row in a table without a
+/// primary key (each driver reads it as its own: `ctid`, `rowid`).
+pub const PLACE: &str = "ctid";
 
 // ------------------------------------------------------------------- sql
 
@@ -1205,6 +1225,33 @@ pub fn column_condition(dialect: Dialect, column: &str, text: &str) -> Option<St
     ))
 }
 
+/// Under a column of dates, a comparison with a year alone (`> 1990`, `=
+/// 2024`): the dates of the years it says. None for anything else.
+pub fn year_condition(dialect: Dialect, column: &str, text: &str) -> Option<String> {
+    let text = text.trim();
+    let (operator, rest) = [">=", "<=", "<>", "!=", "=", ">", "<"]
+        .iter()
+        .find_map(|op| text.strip_prefix(op).map(|rest| (*op, rest.trim())))?;
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: u32 = rest.parse().ok()?;
+    let name = quote_ident_in(dialect, column);
+    let start = |y: u32| quote_literal_in(dialect, &format!("{y:04}-01-01"));
+    Some(match operator {
+        ">" => format!("{name} >= {}", start(year + 1)),
+        ">=" => format!("{name} >= {}", start(year)),
+        "<" => format!("{name} < {}", start(year)),
+        "<=" => format!("{name} < {}", start(year + 1)),
+        "=" => format!("{name} >= {} AND {name} < {}", start(year), start(year + 1)),
+        _ => format!(
+            "({name} < {} OR {name} >= {})",
+            start(year),
+            start(year + 1)
+        ),
+    })
+}
+
 /// The condition that keeps the rows with a text in any of the columns.
 pub fn search_condition(dialect: Dialect, columns: &[&str], text: &str) -> Option<String> {
     let text = text.trim();
@@ -1412,14 +1459,17 @@ pub fn deferrable(
 
 // ------------------------------------------------------------------- urls
 
-/// The JDBC URL of a connection, as a JetBrains IDE shows it.
-pub fn jdbc_url(host: &str, port: u16, database: &str) -> String {
+/// The JDBC URL of a connection, as a JetBrains IDE shows it: of its
+/// system (a file for SQLite and DuckDB).
+pub fn jdbc_url(dialect: Dialect, host: &str, port: u16, database: &str) -> String {
     let database = database.trim();
-    if database.is_empty() {
-        format!("jdbc:postgresql://{host}:{port}/")
-    } else {
-        format!("jdbc:postgresql://{host}:{port}/{database}")
-    }
+    let scheme = match dialect {
+        Dialect::Sqlite => return format!("jdbc:sqlite:{database}"),
+        Dialect::Duckdb => return format!("jdbc:duckdb:{database}"),
+        Dialect::Postgres => "postgresql",
+        Dialect::Mysql => "mysql",
+    };
+    format!("jdbc:{scheme}://{host}:{port}/{database}")
 }
 
 /// What a URL says.
@@ -1575,7 +1625,7 @@ mod tests {
             set: vec![("name".into(), Some("it's".into())), ("due".into(), None)],
         };
         assert_eq!(
-            display_change(&update, "public", "Order Items"),
+            display_change(&update, Dialect::Postgres, "public", "Order Items"),
             "UPDATE \"public\".\"Order Items\" SET \"name\" = 'it''s', \"due\" = NULL WHERE \"id\" = '7'"
         );
         let delete = Change {
@@ -1585,8 +1635,32 @@ mod tests {
             set: vec![],
         };
         assert_eq!(
-            display_change(&delete, "s", "t"),
+            display_change(&delete, Dialect::Postgres, "s", "t"),
             "DELETE FROM \"s\".\"t\" WHERE \"a\" = '1' AND \"b\" = 'x'"
+        );
+        // A row without a key, in the words of its system.
+        let placed = Change {
+            kind: ChangeKind::Update,
+            key: vec![(PLACE.into(), "3".into())],
+            set: vec![("name".into(), Some("b".into()))],
+            original: vec![("name".into(), Some("a".into())), ("n".into(), None)],
+        };
+        assert_eq!(
+            display_change(&placed, Dialect::Postgres, "s", "t"),
+            "UPDATE \"s\".\"t\" SET \"name\" = 'b' WHERE \"ctid\" = '3' AND \"name\"::text IS NOT DISTINCT FROM 'a' AND \"n\" IS NULL"
+        );
+        assert_eq!(
+            display_change(&placed, Dialect::Duckdb, "main", "t"),
+            "UPDATE \"main\".\"t\" SET \"name\" = 'b' WHERE rowid = '3' AND \"name\" IS NOT DISTINCT FROM 'a' AND \"n\" IS NULL"
+        );
+        assert_eq!(
+            display_change(&placed, Dialect::Sqlite, "main", "t"),
+            "UPDATE \"main\".\"t\" SET \"name\" = 'b' WHERE rowid = '3' AND \"name\" IS 'a' AND \"n\" IS NULL"
+        );
+        let mysql = display_change(&update, Dialect::Mysql, "shop", "items");
+        assert_eq!(
+            mysql,
+            "UPDATE `shop`.`items` SET `name` = 'it''s', `due` = NULL WHERE `id` = '7'"
         );
     }
 
@@ -1599,7 +1673,7 @@ mod tests {
             set: vec![("label".into(), Some("it's".into())), ("due".into(), None)],
         };
         assert_eq!(
-            display_change(&insert, "public", "items"),
+            display_change(&insert, Dialect::Postgres, "public", "items"),
             "INSERT INTO \"public\".\"items\" (\"label\", \"due\") VALUES ('it''s', NULL)"
         );
         let empty = Change {
@@ -1609,7 +1683,7 @@ mod tests {
             set: vec![],
         };
         assert_eq!(
-            display_change(&empty, "s", "t"),
+            display_change(&empty, Dialect::Postgres, "s", "t"),
             "INSERT INTO \"s\".\"t\" DEFAULT VALUES"
         );
     }
@@ -1809,10 +1883,26 @@ mod tests {
     #[test]
     fn a_url_is_built_from_its_parts() {
         assert_eq!(
-            jdbc_url("localhost", 5432, "shop"),
+            jdbc_url(Dialect::Postgres, "localhost", 5432, "shop"),
             "jdbc:postgresql://localhost:5432/shop"
         );
-        assert_eq!(jdbc_url("h", 1, " "), "jdbc:postgresql://h:1/");
+        assert_eq!(
+            jdbc_url(Dialect::Postgres, "h", 1, " "),
+            "jdbc:postgresql://h:1/"
+        );
+        // Of its own system.
+        assert_eq!(
+            jdbc_url(Dialect::Mysql, "127.0.0.1", 3306, "shop"),
+            "jdbc:mysql://127.0.0.1:3306/shop"
+        );
+        assert_eq!(
+            jdbc_url(Dialect::Sqlite, "", 0, "/data/shop.db"),
+            "jdbc:sqlite:/data/shop.db"
+        );
+        assert_eq!(
+            jdbc_url(Dialect::Duckdb, "", 0, "/data/a.duckdb"),
+            "jdbc:duckdb:/data/a.duckdb"
+        );
     }
 
     #[test]
@@ -1904,6 +1994,15 @@ mod tests {
 
     #[test]
     fn a_column_filter_reads_an_operator_or_looks_inside() {
+        let y = |t: &str| year_condition(Dialect::Postgres, "born", t);
+        assert_eq!(y("> 1990").as_deref(), Some("\"born\" >= '1991-01-01'"));
+        assert_eq!(y("<=1990").as_deref(), Some("\"born\" < '1991-01-01'"));
+        assert_eq!(
+            y("=2024").as_deref(),
+            Some("\"born\" >= '2024-01-01' AND \"born\" < '2025-01-01'")
+        );
+        assert_eq!(y("> 1990-05-01"), None);
+        assert_eq!(y("1990"), None);
         let c = |t: &str| column_condition(Dialect::Postgres, "age", t);
         assert_eq!(c(""), None);
         assert_eq!(c("  "), None);
@@ -1936,15 +2035,6 @@ mod tests {
             search_condition(Dialect::Postgres, &["a", "b c"], " Foo ").as_deref(),
             Some("\"a\"::text ILIKE '%Foo%' OR \"b c\"::text ILIKE '%Foo%'")
         );
-    }
-
-    #[test]
-    fn a_size_is_read_in_the_unit_that_fits() {
-        assert_eq!(human_size(0), "0 B");
-        assert_eq!(human_size(1023), "1023 B");
-        assert_eq!(human_size(1536), "1.5 KB");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
-        assert_eq!(human_size(-4), "0 B");
     }
 
     #[test]

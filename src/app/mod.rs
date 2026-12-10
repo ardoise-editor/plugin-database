@@ -5,13 +5,16 @@
 
 mod database;
 mod db_tools;
+pub(crate) use db_tools::copy_database;
 mod db_tree;
 mod table_admin;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::database::{DbMsg, State, TableTab};
 pub use crate::task::{Effect, Task};
@@ -33,14 +36,69 @@ pub enum Window {
     /// A text, the linked rows, a new schema, a question, an SSH key.
     Text,
     Diagram,
+    Plan,
+}
+
+/// The table a tab of the editor shows, kept from one run to the next: the
+/// editor brings its tabs back, and asks for each when it is shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptTab {
+    pub conn: u64,
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+}
+
+/// The tabs of tables kept, by the number of their id (`table-<n>`), and
+/// the number the next tab takes: an id is never given twice, so a tab the
+/// editor brought back is never taken for another table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeptTabs {
+    pub next: u64,
+    pub tabs: BTreeMap<u64, KeptTab>,
+}
+
+/// The most tabs kept: the oldest go first (the editor lost them anyway).
+const MAX_KEPT_TABS: usize = 200;
+
+impl KeptTabs {
+    pub fn read(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn write(&self, path: &Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = crate::fsutil::write_atomic(path, text.as_bytes(), false);
+        }
+    }
+}
+
+/// The number of a tab id of a table (`table-7`: 7).
+fn tab_number(id: &str) -> Option<u64> {
+    id.strip_prefix("table-")?.parse().ok()
 }
 
 pub struct App {
     pub db: State,
     pub db_tabs: HashMap<PathBuf, TableTab>,
     pub db_counter: usize,
+    /// The results opened so far: each is "Result n", counted apart from
+    /// the tabs of tables.
+    pub db_results: usize,
     /// The id of the tab of the editor each table tab is.
     pub tab_ids: HashMap<PathBuf, String>,
+    /// The tables of the tabs, kept for the next run.
+    pub kept: KeptTabs,
+    /// Where they are kept (none: not kept, as in the tests).
+    pub kept_file: Option<PathBuf>,
+    /// The id the next table opened takes: a tab the editor brought back.
+    reuse_id: Option<String>,
     /// The tab of the plugin in front, if one is.
     pub current_file: Option<PathBuf>,
     /// Keys held with the last click.
@@ -51,6 +109,8 @@ pub struct App {
     /// The text the diagram of a schema is copied as (Mermaid), and its
     /// picture, while its tab is open.
     pub diagram: Option<crate::database::diagram::Shown>,
+    /// The plans of the statements explained last, in their tab.
+    pub plan: Option<crate::database::plan::PlanView>,
 }
 
 impl App {
@@ -59,12 +119,17 @@ impl App {
             db: State::load(),
             db_tabs: HashMap::new(),
             db_counter: 0,
+            db_results: 0,
             tab_ids: HashMap::new(),
+            kept: KeptTabs::default(),
+            kept_file: None,
+            reuse_id: None,
             current_file: None,
             mod_shift: false,
             mod_alt: false,
             effects: Vec::new(),
             diagram: None,
+            plan: None,
         }
     }
 
@@ -127,6 +192,7 @@ impl App {
                 true
             }
             Window::Diagram => self.diagram.take().is_some(),
+            Window::Plan => self.plan.take().is_some(),
         }
     }
 
@@ -134,13 +200,97 @@ impl App {
         self.effects.push(Effect::Say(text.into(), error));
     }
 
-    /// The id of the tab of a table (made the first time).
+    /// Reads the tables of the tabs of the last run, from `path`.
+    pub fn keep_tabs_in(&mut self, path: PathBuf) {
+        self.kept = KeptTabs::read(&path);
+        self.kept_file = Some(path);
+    }
+
+    fn save_kept(&mut self) {
+        while self.kept.tabs.len() > MAX_KEPT_TABS {
+            self.kept.tabs.pop_first();
+        }
+        if let Some(path) = &self.kept_file {
+            self.kept.write(path);
+        }
+    }
+
+    /// The id of the tab of a table (made the first time): a number never
+    /// given before, even in an earlier run.
     pub fn tab_id(&mut self, path: &std::path::Path) -> String {
-        let next = self.tab_ids.len() + 1;
-        self.tab_ids
-            .entry(path.to_path_buf())
-            .or_insert_with(|| format!("table-{next}"))
-            .clone()
+        if let Some(id) = self.tab_ids.get(path) {
+            return id.clone();
+        }
+        let id = match self.reuse_id.take() {
+            Some(id) => id,
+            None => {
+                let used = self.tab_ids.values().filter_map(|id| tab_number(id)).max();
+                let n = self.kept.next.max(used.unwrap_or(0) + 1).max(1);
+                self.kept.next = n + 1;
+                format!("table-{n}")
+            }
+        };
+        self.tab_ids.insert(path.to_path_buf(), id.clone());
+        // A table (not the rows of a query) is opened again next time.
+        if let (Some(n), Some(tab)) = (
+            tab_number(&id),
+            self.db_tabs.get(path).filter(|t| t.query.is_none()),
+        ) {
+            self.kept.tabs.insert(
+                n,
+                KeptTab {
+                    conn: tab.conn,
+                    database: tab.database.clone(),
+                    schema: tab.schema.clone(),
+                    table: tab.table.clone(),
+                },
+            );
+        }
+        self.save_kept();
+        id
+    }
+
+    /// A tab closed: its table is not opened again.
+    pub fn forget_tab(&mut self, id: &str) {
+        if let Some(n) = tab_number(id) {
+            if self.kept.tabs.remove(&n).is_some() {
+                self.save_kept();
+            }
+        }
+    }
+
+    /// Whether `id` is a tab of the last run whose table is kept, and not
+    /// open yet in this one.
+    pub fn kept_table(&self, id: &str) -> bool {
+        self.path_of(id).is_none()
+            && tab_number(id).is_some_and(|n| self.kept.tabs.contains_key(&n))
+    }
+
+    /// A tab the editor brought back from the last run, shown: its table is
+    /// opened in it again. None: nothing is known of it.
+    pub fn restore_tab(&mut self, id: &str) -> Option<Task<Message>> {
+        let n = tab_number(id)?;
+        let kept = self.kept.tabs.get(&n).cloned()?;
+        if self.db.connection(kept.conn).is_none() {
+            // Its data source was removed since.
+            self.forget_tab(id);
+            return None;
+        }
+        let open = self.db_tabs.values().any(|t| {
+            t.conn == kept.conn
+                && t.database == kept.database
+                && t.schema == kept.schema
+                && t.table == kept.table
+        });
+        if open {
+            // Already in another tab: that one is enough.
+            self.forget_tab(id);
+            return None;
+        }
+        self.reuse_id = Some(id.to_string());
+        let task = self.db_open_table(kept.conn, kept.database, kept.schema, kept.table);
+        self.reuse_id = None;
+        Some(task)
     }
 
     /// The table tab an id of the editor stands for.
@@ -172,7 +322,10 @@ impl App {
     pub fn close_path(&mut self, path: PathBuf) -> Task<Message> {
         self.db_tabs.remove(&path);
         match self.tab_ids.remove(&path) {
-            Some(id) => Task::effect(Effect::CloseTab(id)),
+            Some(id) => {
+                self.forget_tab(&id);
+                Task::effect(Effect::CloseTab(id))
+            }
             None => Task::none(),
         }
     }
