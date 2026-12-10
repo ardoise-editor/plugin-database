@@ -2268,7 +2268,8 @@ pub struct TableTab {
     pub anchor: Option<(usize, usize)>,
     /// The SQL of a result tab: it shows what a query gave, not a table.
     pub query: Option<String>,
-    /// What a result tab is called.
+    /// What a result tab is called; a table tab when its name is not
+    /// enough (another of that name is open).
     pub title: String,
     /// The query can be sorted, filtered and paged (it only reads).
     pub paged: bool,

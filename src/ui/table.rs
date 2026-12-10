@@ -37,7 +37,7 @@ pub(crate) fn menu(tab: &TableTab) -> Vec<MenuItem> {
     let mut groups = vec![
         vec![
             ("view", t!("db.cell_view"), Some("eye"), true),
-            ("form", t!("db.form_open"), None, true),
+            ("form", t!("db.form_open"), Some("text-cursor-input"), true),
             (
                 "links",
                 t!("db.links_menu"),
@@ -47,11 +47,16 @@ pub(crate) fn menu(tab: &TableTab) -> Vec<MenuItem> {
         ],
         vec![
             ("copy", t!("db.cell_copy"), Some("copy"), true),
-            ("row_copy", t!("db.row_copy"), None, true),
-            ("copy_csv", t!("db.copy_csv"), None, true),
-            ("copy_insert", t!("db.copy_insert"), None, true),
-            ("copy_markdown", t!("db.copy_markdown"), None, true),
-            ("copy_tsv", t!("db.copy_tsv"), None, true),
+            ("row_copy", t!("db.row_copy"), Some("rows-2"), true),
+            ("copy_csv", t!("db.copy_csv"), Some("table-2"), true),
+            ("copy_insert", t!("db.copy_insert"), Some("code-xml"), true),
+            (
+                "copy_markdown",
+                t!("db.copy_markdown"),
+                Some("file-text"),
+                true,
+            ),
+            ("copy_tsv", t!("db.copy_tsv"), Some("columns-2"), true),
         ],
         vec![
             (
@@ -67,8 +72,8 @@ pub(crate) fn menu(tab: &TableTab) -> Vec<MenuItem> {
         groups.extend([
             vec![
                 ("edit", t!("db.cell_edit"), Some("pencil"), true),
-                ("null", t!("db.cell_null"), None, true),
-                ("default", t!("db.cell_default"), None, true),
+                ("null", t!("db.cell_null"), Some("minus"), true),
+                ("default", t!("db.cell_default"), Some("rotate-ccw"), true),
                 ("pick", t!("db.pick_date"), Some("calendar"), true),
             ],
             vec![
@@ -114,6 +119,12 @@ fn the_grid(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
                 .get(&column.name)
                 .cloned()
                 .unwrap_or_default(),
+            // A date is picked in a column of dates, times or both only.
+            menu_off: if PickKind::of(&column.kind).is_none() {
+                vec!["menu:pick".to_string()]
+            } else {
+                Vec::new()
+            },
         }
     });
     let count = tab.pending.rows(page);
@@ -209,13 +220,7 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
     } else {
         format!("{}.{}", tab.schema, tab.table)
     };
-    let mut bar = vec![
-        text(title).style(TextStyle::Bold),
-        text(range).style(TextStyle::Muted),
-    ];
-    if shown.is_some() && !is_query {
-        bar.push(ui.tool("Σ", DbMsg::Count(owned())));
-    }
+    let mut bar = vec![text(title).style(TextStyle::Bold)];
     if tab.editable() && shown.is_some_and(|page| page.primary_key.is_empty()) && !is_query {
         bar.push(text(t!("db.keyless_table").to_string()).style(TextStyle::Muted));
     }
@@ -275,17 +280,24 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
             Some(tab.page_size.to_string()),
             move |n| DbMsg::PageSize(p.clone(), n.parse().unwrap_or(500)),
         ));
-        bar.push(ui.button_if("‹", (tab.offset() > 0).then(|| DbMsg::Turn(owned(), -1))));
+        bar.push(
+            ui.button_if("‹", (tab.offset() > 0).then(|| DbMsg::Turn(owned(), -1)))
+                .tooltip(t!("db.page_previous").to_string()),
+        );
         bar.push(
             ui.button_if(
                 "›",
                 shown
                     .is_some_and(|page| page.has_more)
                     .then(|| DbMsg::Turn(owned(), 1)),
-            ),
+            )
+            .tooltip(t!("db.page_next").to_string()),
         );
     }
-    bar.push(ui.button_if("⟳", (!tab.loading).then(|| DbMsg::Refresh(owned()))));
+    bar.push(
+        ui.button_if("⟳", (!tab.loading).then(|| DbMsg::Refresh(owned())))
+            .tooltip(t!("db.reload_rows").to_string()),
+    );
     if !tab.hidden.is_empty() {
         bar.push(ui.tool(
             t!("db.show_columns", n = tab.hidden.len()).to_string(),
@@ -310,6 +322,15 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         ] {
             bar.push(ui.button_if(label, ready.then(|| DbMsg::Export(owned(), format))));
         }
+    }
+    // The rows shown, and how many there are, last: as they change (a page
+    // further on, the total counted), nothing of the bar moves.
+    bar.push(text(range).style(TextStyle::Muted));
+    if shown.is_some() && !is_query {
+        bar.push(
+            ui.tool("Σ", DbMsg::Count(owned()))
+                .tooltip(t!("db.count_rows").to_string()),
+        );
     }
     let mut page = vec![row(bar).spacing(6.0)];
     page.extend(waiting);

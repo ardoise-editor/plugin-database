@@ -608,7 +608,37 @@ impl App {
         self.db_counter += 1;
         let path = PathBuf::from(format!("db://{}/{}", self.db_counter, title));
         let key = (conn, database.clone(), schema.clone(), table.clone());
+        // A table of the name of one already open elsewhere says where it is
+        // from: two tabs `customers` could not be told apart.
+        let shown = |t: &TableTab| {
+            if t.title.is_empty() {
+                t.table.clone()
+            } else {
+                t.title.clone()
+            }
+        };
+        let namesakes: Vec<&TableTab> = self
+            .db_tabs
+            .values()
+            .filter(|t| shown(t) == table && t.query.is_none())
+            .collect();
+        let named = if namesakes.iter().any(|t| t.conn != conn) {
+            let source = self
+                .db
+                .connection(conn)
+                .map(|c| c.label())
+                .unwrap_or_default();
+            format!("{table} · {source}")
+        } else if namesakes
+            .iter()
+            .any(|t| t.schema != schema || t.database != database)
+        {
+            format!("{schema}.{table}")
+        } else {
+            String::new()
+        };
         let mut tab = TableTab::new(conn, database, schema, table, self.db.page_size);
+        tab.title = named;
         tab.dialect = self
             .db
             .connection(conn)

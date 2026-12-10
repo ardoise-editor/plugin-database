@@ -658,7 +658,7 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
                 vec![
                     action(
                         t!("db.table_empty"),
-                        None,
+                        Some("x"),
                         DbMsg::AskEmpty(a, b.clone(), c.clone(), d.clone()),
                     )
                     .danger(),

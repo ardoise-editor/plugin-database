@@ -2951,3 +2951,45 @@ fn the_console_reads_the_tables_of_its_source_for_the_completion() {
     app.db.trees.insert(id, Tree::Loaded(Vec::new()));
     assert!(matches!(app.db_console_catalog(), crate::task::Task::None));
 }
+
+#[test]
+fn a_table_of_the_name_of_one_open_elsewhere_says_where_it_is_from() {
+    use crate::database::{DbMsg, Dialog, Field};
+    let (mut app, first) = db_app(true);
+    assert_eq!(app.db_tabs[&first].title, "");
+    let mut form = Dialog::new();
+    form.set(Field::Name, "Other".into());
+    form.set(Field::User, "dev".into());
+    let other = app.db.apply(&form).unwrap();
+    let open = |app: &mut App, conn: u64, schema: &str| {
+        let _ = app.update(Message::Db(DbMsg::OpenTable(
+            conn,
+            "shop".into(),
+            schema.into(),
+            "items".into(),
+        )));
+        app.current_file.clone().unwrap()
+    };
+    let elsewhere = open(&mut app, other, "public");
+    assert_eq!(app.db_tabs[&elsewhere].title, "items · Other");
+    let id = app.db_tabs[&first].conn;
+    let schema = open(&mut app, id, "sales");
+    // On the same source, its schema tells it apart.
+    assert_eq!(app.db_tabs[&schema].title, "sales.items");
+    // The same table again: its tab, not a new one.
+    assert_eq!(open(&mut app, id, "public"), first);
+}
+
+#[test]
+fn the_date_picker_is_offered_on_the_cells_of_dates_only() {
+    let (app, path) = db_app(true);
+    let mut ui = crate::ui::Ui::new(false);
+    let node = crate::ui::table::view(&mut ui, &path, &app.db_tabs[&path]);
+    let json = serde_json::to_string(&node).unwrap();
+    // id and label leave it out, due (a date) keeps it.
+    assert_eq!(
+        json.matches(r#""menu_off":["menu:pick"]"#).count(),
+        2,
+        "{json}"
+    );
+}
