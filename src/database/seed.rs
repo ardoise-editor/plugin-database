@@ -76,6 +76,11 @@ fn value(dialect: Dialect, column: &ColumnDef, i: usize, unique_base: Option<&st
             _ => "X'00'".into(),
         };
     }
+    // An address where the name says so, even of a type not known (a
+    // domain that checks the @): text would be refused by its check.
+    if column.name.to_lowercase().contains("mail") {
+        return quote_literal_in(dialect, &format!("user{i}@example.com"));
+    }
     let text_like = ["char", "text", "string", "clob", "name", "citext"]
         .iter()
         .any(|k| kind.contains(k));
@@ -233,6 +238,7 @@ mod tests {
                 column("active", "boolean"),
                 column("born", "date"),
                 column("owner_id", "integer"),
+                column("email", "email"),
             ],
             constraints: vec![ConstraintDef {
                 name: "fk".into(),
@@ -244,11 +250,13 @@ mod tests {
         let sql = insert_rows(Dialect::Postgres, "public", "pets", &structure, 2);
         // The identity is the server's own.
         assert!(sql.starts_with(
-            "INSERT INTO \"public\".\"pets\" (\"name\", \"price\", \"active\", \"born\", \"owner_id\")"
+            "INSERT INTO \"public\".\"pets\" (\"name\", \"price\", \"active\", \"born\", \"owner_id\", \"email\")"
         ));
         // A text that is too long keeps its end, the number.
         assert!(sql.contains("'name_1'") && sql.contains("1.50") && sql.contains("true"));
         assert!(sql.contains("'2024-01-02'"));
+        // An address, though its type (a domain) is not known.
+        assert!(sql.contains("'user1@example.com'"), "{sql}");
         assert!(sql.contains(
             "(SELECT \"id\" FROM (SELECT \"id\", ROW_NUMBER() OVER (ORDER BY \"id\") AS n FROM \"public\".\"owners\") AS fk_rows WHERE n = 1 % (SELECT COUNT(*) FROM \"public\".\"owners\") + 1)"
         ));

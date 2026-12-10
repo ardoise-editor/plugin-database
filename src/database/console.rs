@@ -75,7 +75,7 @@ impl LogEntry {
             self.ms
         );
         if let Some(rows) = self.rows {
-            head.push_str(&format!(" {}", rust_i18n::t!("db.log_rows", n = rows)));
+            head.push_str(&format!(" {}", super::counted("db.log_rows", rows)));
         }
         let mut out = format!("{head}\n{}", self.sql);
         if let Some(error) = &self.error {
@@ -1043,7 +1043,7 @@ mod tests {
             error: None,
             internal: false,
         };
-        assert_eq!(ok.text(), "10:00:00 shop ✓ 3 ms 1 rows\nSELECT 1");
+        assert_eq!(ok.text(), "10:00:00 shop ✓ 3 ms 1 row\nSELECT 1");
         let failed = LogEntry {
             error: Some("boom".into()),
             rows: None,

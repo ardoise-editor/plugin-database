@@ -141,8 +141,23 @@ pub fn view(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
 fn general(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
     let d = &dialog.draft;
     let mut form = Vec::new();
+    // The password asked for: its field first, typed in at once (the rest
+    // of the form is below, out of sight).
+    let asked = dialog.needs_password && d.auth == Auth::UserPassword;
     if dialog.needs_password {
         form.push(text(t!("db.password_needed").to_string()).style(TextStyle::Error));
+    }
+    if asked {
+        let id = format!("{:?}", Field::Password);
+        let input = ui
+            .input(&id, &dialog.password, "", |t| {
+                DbMsg::Text(Field::Password, t)
+            })
+            .secret()
+            .focused();
+        // Enter saves and connects.
+        let input = ui.submit(input, DbMsg::Save);
+        form.push(labelled(t!("db.field_password").to_string(), input));
     }
     form.push(ui.tool(
         t!("db.env_import").to_string(),
@@ -294,7 +309,7 @@ fn general(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
             Field::User,
             false,
         );
-        if d.auth == Auth::UserPassword {
+        if d.auth == Auth::UserPassword && !asked {
             let password = field(
                 ui,
                 t!("db.field_password").to_string(),
@@ -344,7 +359,8 @@ fn general(ui: &mut Ui, state: &State, dialog: &Dialog) -> Node {
 fn driver_line(ui: &mut Ui, state: &State, dialect: Dialect) -> Node {
     let _ = ui;
     match state.driver_of(dialect) {
-        Driver::Ready => text(t!("db.driver_ready").to_string()).style(TextStyle::Muted),
+        Driver::Ready => text(t!("db.driver_ready", system = dialect.label()).to_string())
+            .style(TextStyle::Muted),
         Driver::Missing => text(t!("db.driver_missing_plugin").to_string()).style(TextStyle::Error),
         _ => text(t!("db.driver_checking").to_string()).style(TextStyle::Muted),
     }

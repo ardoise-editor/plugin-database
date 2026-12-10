@@ -344,10 +344,23 @@ fn log(ui: &mut Ui, app: &App) -> Node {
         .filter(|(_, e)| c.show_internal || !e.internal)
         .filter(|(_, e)| c.matches(e))
         .collect();
+    // Only what is hidden (the app's own queries) or nothing the search
+    // finds: said, not a blank.
+    if kept.is_empty() {
+        let why = if c.log_filter.trim().is_empty() {
+            t!("db.log_empty")
+        } else {
+            t!("db.log_no_match")
+        };
+        return column([tools, text(why.to_string()).style(TextStyle::Muted)]).spacing(8.0);
+    }
     let older = kept.len().saturating_sub(c.log_limit);
     let mut list = Vec::new();
     if older > 0 {
-        list.push(ui.tool(t!("db.log_older", n = older).to_string(), DbMsg::LogMore));
+        list.push(ui.tool(
+            crate::database::counted("db.log_older", older),
+            DbMsg::LogMore,
+        ));
     }
     for (at, entry) in kept.into_iter().skip(older) {
         let ok = entry.error.is_none();
@@ -365,14 +378,7 @@ fn log(ui: &mut Ui, app: &App) -> Node {
             text(format!("{} ms", entry.ms)).style(TextStyle::Muted),
         ];
         if let Some(rows) = entry.rows {
-            head.push(
-                text(if rows == 1 {
-                    t!("db.log_row_one").to_string()
-                } else {
-                    t!("db.log_rows", n = rows).to_string()
-                })
-                .style(TextStyle::Muted),
-            );
+            head.push(text(crate::database::counted("db.log_rows", rows)).style(TextStyle::Muted));
         }
         head.push(fill());
         head.push(ui.icon_tool(

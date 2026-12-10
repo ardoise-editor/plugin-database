@@ -152,7 +152,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                                 .tree_item(table.name.clone(), DbMsg::Picked(picked.clone()))
                                 .icon(glyph(table.kind));
                             if tables_seen {
-                                line = line.menu(menu(ui, &picked));
+                                line = line.menu(menu(ui, &picked, connection.dialect));
                             }
                             let toggle = DbMsg::ToggleTable(
                                 id,
@@ -206,7 +206,11 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                                         ),
                                     )
                                     .icon("ƒ")
-                                    .menu(menu(ui, &picked))
+                                    .menu(menu(
+                                        ui,
+                                        &picked,
+                                        connection.dialect,
+                                    ))
                                 })
                                 .collect();
                             items.push(folder(
@@ -229,7 +233,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                                     );
                                     ui.tree_item(n.to_string(), DbMsg::Toggle(schema_key.clone()))
                                         .icon("hash")
-                                        .menu(menu(ui, &picked))
+                                        .menu(menu(ui, &picked, connection.dialect))
                                 })
                                 .collect();
                             items.push(folder(
@@ -252,7 +256,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                                     );
                                     ui.tree_item(n.to_string(), DbMsg::Toggle(schema_key.clone()))
                                         .icon("τ")
-                                        .menu(menu(ui, &picked))
+                                        .menu(menu(ui, &picked, connection.dialect))
                                 })
                                 .collect();
                             items.push(folder(
@@ -272,7 +276,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             line = line.detail(schema.tables.len().to_string());
                         }
                         if schemas_seen {
-                            line = line.menu(menu(ui, &picked));
+                            line = line.menu(menu(ui, &picked, connection.dialect));
                         }
                         ui.on_toggle(&line, DbMsg::Toggle(schema_key.clone()));
                         schemas.push(
@@ -287,7 +291,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
                             .tree_item(database.name.clone(), DbMsg::Picked(picked.clone()))
                             .icon("⛁");
                         if open {
-                            line = line.menu(menu(ui, &picked));
+                            line = line.menu(menu(ui, &picked, connection.dialect));
                         }
                         ui.on_toggle(&line, DbMsg::Toggle(database_key.clone()));
                         children.push(
@@ -304,7 +308,7 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
         let line = ui
             .tree_item(connection.label(), DbMsg::Picked(Picked::Connection(id)))
             .icon("⛃")
-            .menu(menu(ui, &Picked::Connection(id)));
+            .menu(menu(ui, &Picked::Connection(id), connection.dialect));
         ui.on_toggle(&line, DbMsg::Toggle(key.clone()));
         let item = line.expandable().expanded(open).children(children);
         // A data source of a group goes into the folder of that name.
@@ -390,7 +394,9 @@ impl Action {
 /// What can be done to a node, in groups: the menu draws a line between two
 /// groups, and the bar shows those marked for it. Both come from here, so
 /// they never say different things.
-fn groups(picked: &Picked) -> Vec<Vec<Action>> {
+fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
+    // SQLite makes no schema (another file is attached instead).
+    let schemas = dialect != Dialect::Sqlite;
     // Functions, sequences and types are those of PostgreSQL.
     let quoted = |name: &str| crate::database::completion::quoted(name, Dialect::Postgres);
     // A function, a sequence, a type: its name, and the statement that
@@ -466,12 +472,17 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
             ],
         ],
         Picked::Database(id, database) => vec![
-            vec![action(
-                t!("db.new_schema"),
-                Some("plus"),
-                DbMsg::NewSchema(id, database.clone()),
-            )
-            .bar()],
+            schemas
+                .then(|| {
+                    action(
+                        t!("db.new_schema"),
+                        Some("plus"),
+                        DbMsg::NewSchema(id, database.clone()),
+                    )
+                    .bar()
+                })
+                .into_iter()
+                .collect(),
             vec![
                 action(
                     t!("db.search_all"),
@@ -501,19 +512,21 @@ fn groups(picked: &Picked) -> Vec<Vec<Action>> {
             ],
         ],
         Picked::Schema(id, database, schema) => vec![
-            vec![
-                action(
-                    t!("db.new_table"),
-                    Some("plus"),
-                    DbMsg::NewTable(id, database.clone(), schema.clone()),
-                )
-                .bar(),
+            vec![action(
+                t!("db.new_table"),
+                Some("plus"),
+                DbMsg::NewTable(id, database.clone(), schema.clone()),
+            )
+            .bar()]
+            .into_iter()
+            .chain(schemas.then(|| {
                 action(
                     t!("db.new_schema"),
                     Some("folder-plus"),
                     DbMsg::NewSchema(id, database.clone()),
-                ),
-            ],
+                )
+            }))
+            .collect(),
             vec![
                 action(
                     t!("db.diagram_short"),
@@ -686,8 +699,8 @@ pub(super) fn menu_of<T>(
 }
 
 /// The right-click menu of a node.
-fn menu(ui: &mut Ui, picked: &Picked) -> Vec<MenuItem> {
-    menu_from(ui, groups(picked))
+fn menu(ui: &mut Ui, picked: &Picked, dialect: Dialect) -> Vec<MenuItem> {
+    menu_from(ui, groups(picked, dialect))
 }
 
 /// The items of a menu, from its groups of actions.
@@ -724,7 +737,17 @@ fn bar(ui: &mut Ui, app: &App, picked: &Picked) -> Node {
         | Picked::Type(_, _, schema, table) => format!("{schema}.{table}"),
         Picked::Routine(_, _, schema, name, args, _) => format!("{schema}.{name}({args})"),
     };
-    let mut tools: Vec<Node> = groups(picked)
+    let id = match picked {
+        Picked::Connection(id)
+        | Picked::Database(id, ..)
+        | Picked::Schema(id, ..)
+        | Picked::Table(id, ..)
+        | Picked::Routine(id, ..)
+        | Picked::Sequence(id, ..)
+        | Picked::Type(id, ..) => *id,
+    };
+    let dialect = app.db.connection(id).map(|c| c.dialect).unwrap_or_default();
+    let mut tools: Vec<Node> = groups(picked, dialect)
         .into_iter()
         .flatten()
         .filter(|a| a.bar)
@@ -772,7 +795,11 @@ fn trigger_items(
         .filter_map(|definition| {
             let (name, when) = trigger_parts(definition)?;
             let drop = crate::database::ddl::drop_trigger(dialect, schema, table, &name);
-            let show = DbMsg::ShowText(name.clone(), definition.clone());
+            let show = DbMsg::ShowText(
+                name.clone(),
+                definition.clone(),
+                Some((*conn, database.clone())),
+            );
             let groups = vec![
                 vec![action(
                     t!("db.show_definition"),
@@ -866,6 +893,23 @@ mod tests {
     };
     use crate::database::{Dialog, Field};
     use ardoise_plugin::protocol::UiEvent;
+
+    #[test]
+    fn sqlite_is_not_offered_a_new_schema() {
+        let made = |picked: &Picked, dialect| {
+            groups(picked, dialect)
+                .into_iter()
+                .flatten()
+                .any(|a| matches!(a.msg, DbMsg::NewSchema(..)))
+        };
+        let database = Picked::Database(1, "main".into());
+        let schema = Picked::Schema(1, "main".into(), "main".into());
+        for picked in [&database, &schema] {
+            assert!(made(picked, Dialect::Postgres));
+            assert!(made(picked, Dialect::Mysql));
+            assert!(!made(picked, Dialect::Sqlite));
+        }
+    }
 
     /// A data source `shop` open on its schema `public`: a table `items`,
     /// open on its structure, and a view.
@@ -1026,7 +1070,9 @@ mod tests {
             .filter(|m| !m.separator)
             .map(|m| picked(&ui, line, m))
             .collect();
-        assert!(matches!(&sent[0], DbMsg::ShowText(n, d) if n == "touch_items" && d == definition));
+        assert!(
+            matches!(&sent[0], DbMsg::ShowText(n, d, _) if n == "touch_items" && d == definition)
+        );
         assert!(matches!(&sent[1], DbMsg::ObjectToConsole(i, d, sql)
             if *i == id && d == "shop" && sql == "DROP TRIGGER touch_items ON public.items;"));
         assert!(line.menu.last().unwrap().danger);

@@ -198,9 +198,9 @@ fn measured_detail(time: Option<f64>, rows: f64, loops: f64, estimated: Option<f
     if let Some(time) = time {
         detail.push(format!("{} ms", ms(time)));
     }
-    detail.push(t!("db.plan_rows", n = number(rows)).to_string());
+    detail.push(super::counted("db.plan_rows", number(rows)));
     if loops > 1.0 {
-        detail.push(t!("db.plan_loops", n = number(loops)).to_string());
+        detail.push(super::counted("db.plan_loops", number(loops)));
     }
     if let Some(estimated) = estimated {
         let (low, high) = (rows.min(estimated).max(1.0), rows.max(estimated).max(1.0));
@@ -218,7 +218,7 @@ fn estimated_detail(cost: Option<f64>, rows: Option<f64>) -> String {
         detail.push(t!("db.plan_cost", cost = number(cost)).to_string());
     }
     if let Some(rows) = rows {
-        detail.push(t!("db.plan_rows_est", n = number(rows)).to_string());
+        detail.push(super::counted("db.plan_rows_est", number(rows)));
     }
     detail.join(" · ")
 }
@@ -625,9 +625,9 @@ fn postgres_node(node: &Value, measured: bool, whole: f64) -> PlanNode {
             detail.push(t!("db.plan_never").to_string());
         } else {
             detail.push(format!("{} ms", ms(inclusive(node, true))));
-            detail.push(t!("db.plan_rows", n = number(rows)).to_string());
+            detail.push(super::counted("db.plan_rows", number(rows)));
             if loops > 1.0 {
-                detail.push(t!("db.plan_loops", n = number(loops)).to_string());
+                detail.push(super::counted("db.plan_loops", number(loops)));
             }
             // The planner was wrong by ten times or more: what it thought.
             let (low, high) = (rows.min(estimated).max(1.0), rows.max(estimated).max(1.0));
@@ -637,7 +637,7 @@ fn postgres_node(node: &Value, measured: bool, whole: f64) -> PlanNode {
         }
     } else {
         detail.push(t!("db.plan_cost", cost = number(inclusive(node, false))).to_string());
-        detail.push(t!("db.plan_rows_est", n = number(estimated)).to_string());
+        detail.push(super::counted("db.plan_rows_est", number(estimated)));
     }
 
     let mut notes = Vec::new();
@@ -668,7 +668,7 @@ fn postgres_node(node: &Value, measured: bool, whole: f64) -> PlanNode {
     if let Some(removed) = node["Rows Removed by Filter"].as_f64().filter(|n| *n > 0.0) {
         notes.push((
             t!("db.plan_filter").to_string(),
-            t!("db.plan_removed", n = number(removed)).to_string(),
+            super::counted("db.plan_removed", number(removed)),
         ));
     }
     let hit = node["Shared Hit Blocks"].as_f64().unwrap_or(0.0);
@@ -984,7 +984,7 @@ mod tests {
             format!(
                 "{} · {}",
                 t!("db.plan_cost", cost = "8.30"),
-                t!("db.plan_rows_est", n = "1")
+                t!("db.plan_rows_est_one")
             )
         );
         assert_eq!(step.share, Some(1.0));
@@ -1100,7 +1100,7 @@ mod tests {
             format!(
                 "{} · {}",
                 t!("db.plan_cost", cost = "0.90"),
-                t!("db.plan_rows_est", n = "1")
+                t!("db.plan_rows_est_one")
             )
         );
         // The sort has no cost: no share; the join its own of 0.9.

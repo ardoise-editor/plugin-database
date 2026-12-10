@@ -30,6 +30,7 @@ impl App {
                     error: None,
                     tab: HealthTab::Tables,
                     running: None,
+                    done: None,
                 });
                 self.db_health_load()
             }
@@ -148,12 +149,18 @@ impl App {
                     }
                     Ok(sql) => {
                         let title = t!("db.compare_result").to_string();
+                        // The SQL is to run on the schema it was compared with.
+                        let target = c
+                            .picked
+                            .and_then(|at| c.choices.get(at))
+                            .map(|(conn, database, _)| (*conn, database.clone()));
                         self.db.compare = None;
                         self.db.text = Some(database::TextView {
                             title,
                             text: sql,
                             sql: true,
                             image: None,
+                            source: target,
                         });
                     }
                     Err(error) => c.error = Some(error),
@@ -279,6 +286,7 @@ impl App {
                 if let Some(view) = self.db.health.as_mut() {
                     view.running = Some(statement.clone());
                     view.error = None;
+                    view.done = None;
                 }
                 Task::perform(
                     database::run_statements_in(params, database, vec![statement]),
@@ -295,10 +303,11 @@ impl App {
                 let Some(view) = self.db.health.as_mut() else {
                     return log;
                 };
-                view.running = None;
+                let ran = view.running.take();
                 match failure {
                     // The numbers are read again: what was cleaned shows.
                     None => {
+                        view.done = ran;
                         let sessions = self.db_sessions_load();
                         let roles = self.db_roles_load();
                         Task::batch([log, self.db_health_load(), sessions, roles])
@@ -310,10 +319,9 @@ impl App {
                 }
             }
             DbMsg::ObjectToConsole(conn, database, sql) => {
-                let on = self.db_message(DbMsg::ConsoleConnection(conn));
-                let into = self.db_message(DbMsg::ConsoleDatabase(database));
+                let on = self.db_console_to(conn, database);
                 let write = self.db_message(DbMsg::HealthToConsole(sql));
-                Task::batch([on, into, write])
+                Task::batch([on, write])
             }
             DbMsg::CopyText(text) => crate::task::copy(text),
             DbMsg::CopyName(conn, schema, name) => {
@@ -357,21 +365,32 @@ impl App {
                     }
                 }
             }
-            DbMsg::ShowText(title, text) => {
+            DbMsg::ShowText(title, text, source) => {
                 self.db.text = Some(database::TextView {
                     title,
                     text,
                     sql: true,
                     image: None,
+                    source,
                 });
                 Task::none()
             }
             DbMsg::HealthToConsole(sql) => {
+                // From the health window: to the console of its database.
+                let on = match self
+                    .db
+                    .health
+                    .as_ref()
+                    .map(|h| (h.conn, h.database.clone()))
+                {
+                    Some((conn, database)) => self.db_console_to(conn, database),
+                    None => Task::none(),
+                };
                 self.db.console.append_query(&sql);
                 self.db.console.save();
                 self.db.console.tab = database::console::ConsoleTab::Queries;
                 self.db.health = None;
-                self.db_show_console(true)
+                Task::batch([on, self.db_show_console(true)])
             }
             DbMsg::ImportOpen(conn, database, schema, table) => {
                 let Some(params) = self.db_params(conn, false) else {
@@ -616,7 +635,8 @@ impl App {
             }
             DbMsg::CopyOpen(conn, database, schema, table) => {
                 self.db.copy_table = Some(CopyTable {
-                    name: table.clone(),
+                    // Into its own source first: under another name.
+                    name: format!("{table}_copy"),
                     schema: schema.clone(),
                     from: (conn, database, schema, table),
                     dest: Some(conn),
@@ -633,6 +653,15 @@ impl App {
                     return Task::none();
                 };
                 c.dest = Some(id);
+                // The name not typed: its own elsewhere, another one beside it.
+                let table = &c.from.3;
+                if c.name == *table || c.name == format!("{table}_copy") {
+                    c.name = if id == c.from.0 {
+                        format!("{table}_copy")
+                    } else {
+                        table.clone()
+                    };
+                }
                 // Its own database, until another is picked.
                 c.database = String::new();
                 c.error = None;
@@ -757,6 +786,16 @@ impl App {
                     .connection(conn)
                     .map(|c| c.dialect)
                     .unwrap_or_default();
+                // In MySQL a schema is a database: what is restored on it
+                // goes into it, not into the database of the connection.
+                let database = if restore
+                    && dialect == database::protocol::Dialect::Mysql
+                    && !schema.is_empty()
+                {
+                    schema.clone()
+                } else {
+                    database
+                };
                 self.db.backup = Some(Backup {
                     conn,
                     dialect,
@@ -778,6 +817,7 @@ impl App {
                         ..Default::default()
                     },
                     path: None,
+                    sql_file: false,
                     running: false,
                     error: None,
                     done: None,
@@ -837,6 +877,8 @@ impl App {
             }
             DbMsg::BackupPicked(path) => {
                 if let (Some(path), Some(b)) = (path, self.db.backup.as_mut()) {
+                    b.sql_file = b.restore
+                        && database::protocol::backup_kind(&path.to_string_lossy()) == Ok("sql");
                     b.path = Some(path);
                     b.error = None;
                     b.done = None;

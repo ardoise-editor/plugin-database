@@ -486,7 +486,15 @@ pub fn window_head(app: &App, id: &str) -> (&'static str, String) {
     match id {
         DIALOG => ("database", t!("db.sub_dialog").to_string()),
         DESIGNER => ("table-2", t!("db.sub_designer").to_string()),
-        HEALTH => ("heart-pulse", t!("db.sub_health").to_string()),
+        HEALTH => {
+            // What each system tells: dead rows are PostgreSQL's.
+            let sub = match db.health.as_ref().map(|h| h.dialect) {
+                Some(crate::database::protocol::Dialect::Postgres) | None => t!("db.sub_health"),
+                Some(crate::database::protocol::Dialect::Duckdb) => t!("db.sub_health_rows"),
+                Some(_) => t!("db.sub_health_sizes"),
+            };
+            ("heart-pulse", sub.to_string())
+        }
         IMPORT => ("file-input", t!("db.sub_import").to_string()),
         COPY => ("copy", t!("db.sub_copy").to_string()),
         BACKUP if db.backup.as_ref().is_some_and(|b| b.restore) => {
@@ -498,7 +506,20 @@ pub fn window_head(app: &App, id: &str) -> (&'static str, String) {
         TEXT if db.search_all.is_some() => ("search", t!("db.sub_search_all").to_string()),
         TEXT if db.confirm.is_some() => ("trash-2", t!("db.sub_confirm").to_string()),
         TEXT if db.ssh_trust.is_some() => ("key-round", t!("db.sub_ssh").to_string()),
-        TEXT if db.new_schema.is_some() => ("folder-plus", t!("db.sub_schema").to_string()),
+        // In MySQL a schema is a database of the server.
+        TEXT if db.new_schema.is_some() => {
+            let mysql = db
+                .new_schema
+                .as_ref()
+                .and_then(|n| db.connection(n.conn))
+                .is_some_and(|c| c.dialect == crate::database::protocol::Dialect::Mysql);
+            let sub = if mysql {
+                t!("db.sub_schema_mysql")
+            } else {
+                t!("db.sub_schema")
+            };
+            ("folder-plus", sub.to_string())
+        }
         TEXT if db.links.is_some() => ("link", t!("db.sub_links").to_string()),
         _ => ("file", t!("db.sub_text").to_string()),
     }
@@ -516,9 +537,13 @@ fn windows(app: &App) -> Vec<(&'static str, String, bool)> {
     vec![
         (
             DIALOG,
+            // Named by the system picked, not always PostgreSQL.
             match &db.dialog {
-                Some(d) if d.editing.is_some() => t!("db.dialog_edit").to_string(),
-                _ => t!("db.dialog_new").to_string(),
+                Some(d) if d.editing.is_some() => {
+                    t!("db.dialog_edit", system = d.draft.dialect.label()).to_string()
+                }
+                Some(d) => t!("db.dialog_new", system = d.draft.dialect.label()).to_string(),
+                None => t!("db.dialog_new", system = "").to_string(),
             },
             db.dialog.is_some(),
         ),

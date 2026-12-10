@@ -88,6 +88,9 @@ pub struct App {
     pub db: State,
     pub db_tabs: HashMap<PathBuf, TableTab>,
     pub db_counter: usize,
+    /// The results opened so far: each is "Result n", counted apart from
+    /// the tabs of tables.
+    pub db_results: usize,
     /// The id of the tab of the editor each table tab is.
     pub tab_ids: HashMap<PathBuf, String>,
     /// The tables of the tabs, kept for the next run.
@@ -116,6 +119,7 @@ impl App {
             db: State::load(),
             db_tabs: HashMap::new(),
             db_counter: 0,
+            db_results: 0,
             tab_ids: HashMap::new(),
             kept: KeptTabs::default(),
             kept_file: None,

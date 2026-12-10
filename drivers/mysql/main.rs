@@ -934,7 +934,7 @@ impl Engine for Session {
         };
         let columns = self
             .internal(&format!(
-                "SELECT table_schema, table_name, column_name, column_type \
+                "SELECT table_schema, table_name, column_name, column_type, column_key \
                  FROM information_schema.columns WHERE {filter} \
                  ORDER BY table_schema, table_name, ordinal_position LIMIT {}",
                 protocol::MAX_COMPLETION_COLUMNS
@@ -945,6 +945,7 @@ impl Engine for Session {
                 table: cell(r, 1),
                 name: cell(r, 2),
                 kind: cell(r, 3),
+                key: cell(r, 4) == "PRI",
             })
             .collect();
         let rows = self.internal(&format!(
@@ -1143,6 +1144,11 @@ mod tests {
         assert!(keys
             .iter()
             .any(|k| k.table == "se_items" && k.ref_table == "se_people"));
+        let columns: Vec<TableColumn> = serde_json::from_value(catalog["columns"].clone()).unwrap();
+        assert!(columns
+            .iter()
+            .filter(|c| c.table == "se_people")
+            .all(|c| c.key == (c.name == "id")));
         let d = call(json!({"op": "definition", "schema": db, "table": "se_people"})).unwrap();
         assert!(d["definition"]
             .as_str()
@@ -1181,6 +1187,23 @@ mod tests {
         let csv = std::fs::read_to_string(&out).unwrap();
         assert!(csv.starts_with("id,name,note\n"));
         let _ = std::fs::remove_file(out);
+        // A backup of a table, restored into another database of the
+        // server: it goes there, not into the database of the connection.
+        let sql = std::env::temp_dir().join(format!("se-mysql-{}.sql", std::process::id()));
+        call(json!({"op": "dump", "schema": db, "table": "se_people",
+            "path": sql.to_string_lossy(), "tool": {"format": "plain"}}))
+        .unwrap();
+        call(json!({"op": "query", "statements": ["DROP DATABASE IF EXISTS se_restored", "CREATE DATABASE se_restored"]}))
+            .unwrap();
+        call(json!({"op": "restore", "database": "se_restored", "path": sql.to_string_lossy()}))
+            .unwrap();
+        let restored = call(
+            json!({"op": "rows", "limit": 10, "sql": "SELECT COUNT(*) FROM se_restored.se_people"}),
+        )
+        .unwrap();
+        assert_eq!(restored["rows"][0][0], "3", "{restored}");
+        call(json!({"op": "query", "statements": ["DROP DATABASE se_restored"]})).unwrap();
+        let _ = std::fs::remove_file(sql);
         // The monitor lists the other sessions of the server.
         assert!(call(json!({"op": "sessions"})).unwrap()["sessions"].is_array());
         // The health of the database: its tables, and what is known of

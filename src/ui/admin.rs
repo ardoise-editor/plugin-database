@@ -4,13 +4,15 @@
 //! new schema), a text to read whole and the rows a row is linked to.
 
 use ardoise_plugin::ui::{
-    column, fill, footer, image, row, scroll, separator, text, ButtonStyle, Node, TextStyle,
+    column, fill, footer, image, row, scroll, separator, text, ButtonStyle, MenuItem, Node,
+    TextStyle,
 };
 
 use super::Ui;
 use crate::database::designer::{common_types, Designer, DesignerTab, Load, Problem, ON_DELETE};
+use crate::database::human_size;
 use crate::database::import::{delimiter_name, Format, DELIMITERS, ENCODINGS};
-use crate::database::protocol::{self, human_size, quote_ident, ConstraintKind, Kind};
+use crate::database::protocol::{self, quote_ident, ConstraintKind, Kind};
 use crate::database::{
     BackupFlag, ColField, ConField, ConfirmAction, CopyField, CopyTable, DbMsg, DesignerMsg,
     HealthTab, HealthView, IdxField, Import, State,
@@ -44,7 +46,13 @@ pub fn health_title(view: &HealthView) -> String {
 }
 
 pub fn import_title(im: &Import) -> String {
-    t!("db.import_title", table = im.table.as_str()).to_string()
+    // With its schema: two schemas may have a table of the name.
+    let table = if im.schema.is_empty() {
+        im.table.clone()
+    } else {
+        format!("{}.{}", im.schema, im.table)
+    };
+    t!("db.import_title", table = table).to_string()
 }
 
 pub fn copy_title(state: &State, copy: &CopyTable) -> String {
@@ -156,7 +164,7 @@ fn problem_text(problem: &Problem) -> String {
         Problem::NeedsReference => t!("db.dp_needs_reference").to_string(),
         Problem::NeedsExpression => t!("db.dp_needs_expression").to_string(),
         Problem::SeveralKeys => t!("db.dp_several_keys").to_string(),
-        Problem::SqliteLimit => t!("db.dp_sqlite_limit").to_string(),
+        Problem::DuckdbConstraint => t!("db.dp_duckdb_constraint").to_string(),
     }
 }
 
@@ -233,16 +241,34 @@ fn cell(node: Node, width: f32) -> Node {
 }
 
 fn columns_tab(ui: &mut Ui, d: &Designer) -> Node {
-    let mut list = vec![row([
-        cell(muted(t!("db.dcol_name").to_string()), COL_NAME),
-        cell(
-            muted(t!("db.dcol_type").to_string()),
-            COL_TYPE + COL_GAP + COL_PICK,
-        ),
-        cell(muted(t!("db.dcol_notnull").to_string()), COL_NULL),
-        muted(t!("db.dcol_default").to_string()),
-    ])
-    .spacing(COL_GAP)];
+    // A new table: its name first, where the keyboard is (it is asked for
+    // before anything can be made).
+    let mut head = Vec::new();
+    if d.creating {
+        let mut name = ui.input("new_table_name", &d.name, "", |t| {
+            say(DesignerMsg::TableName(t))
+        });
+        if d.name.trim().is_empty() {
+            name = name.focused();
+        }
+        head.push(
+            row([cell(muted(t!("db.dgen_name").to_string()), COL_NAME), name]).spacing(COL_GAP),
+        );
+        head.push(separator());
+    }
+    let mut list = head;
+    list.push(
+        row([
+            cell(muted(t!("db.dcol_name").to_string()), COL_NAME),
+            cell(
+                muted(t!("db.dcol_type").to_string()),
+                COL_TYPE + COL_GAP + COL_PICK,
+            ),
+            cell(muted(t!("db.dcol_notnull").to_string()), COL_NULL),
+            muted(t!("db.dcol_default").to_string()),
+        ])
+        .spacing(COL_GAP),
+    );
     let types: Vec<String> = common_types(d.dialect)
         .iter()
         .map(|t| t.to_string())
@@ -275,21 +301,37 @@ fn columns_tab(ui: &mut Ui, d: &Designer) -> Node {
                 say(DesignerMsg::Col(i, ColField::Default, t))
             })
         };
+        let mut name = ui
+            .input(&format!("col_name_{i}"), &c.name, "", move |t| {
+                say(DesignerMsg::Col(i, ColField::Name, t))
+            })
+            .width(COL_NAME);
+        // A column just added: its name is typed at once.
+        if c.original.is_none() && c.name.is_empty() {
+            name = name.focused();
+        }
         list.push(
             row([
-                ui.input(&format!("col_name_{i}"), &c.name, "", move |t| {
-                    say(DesignerMsg::Col(i, ColField::Name, t))
-                })
-                .width(COL_NAME),
+                name,
                 ui.input(&format!("col_type_{i}"), &c.kind, "", move |t| {
                     say(DesignerMsg::Col(i, ColField::Type, t))
                 })
                 .width(COL_TYPE),
-                // The list of the usual types, beside the field: just its arrow.
-                ui.select(&format!("col_types_{i}"), types.clone(), None, move |t| {
-                    say(DesignerMsg::Col(i, ColField::Type, t))
-                })
-                .width(COL_PICK),
+                // The usual types, beside the field: just an arrow, whose
+                // menu is as wide as the names (a list is as narrow as its
+                // button).
+                cell(
+                    ardoise_plugin::ui::button(t!("db.dcol_types").to_string(), "")
+                        .button_style(ardoise_plugin::ui::ButtonStyle::Ghost)
+                        .icon("chevron-down")
+                        .dropdown(types.iter().map(|t| {
+                            MenuItem::new(
+                                t.clone(),
+                                ui.act(say(DesignerMsg::Col(i, ColField::Type, t.clone()))),
+                            )
+                        })),
+                    COL_PICK,
+                ),
                 cell(
                     ui.checkbox(&format!("col_null_{i}"), "", !c.nullable, move |on| {
                         say(DesignerMsg::ColNull(i, !on))
@@ -305,7 +347,8 @@ fn columns_tab(ui: &mut Ui, d: &Designer) -> Node {
             ])
             .spacing(COL_GAP),
         );
-        if c.retyped() {
+        // How the values are turned: PostgreSQL's USING only.
+        if c.retyped() && d.dialect == protocol::Dialect::Postgres {
             let hint = format!("\"{}\"::{}", c.name.trim(), c.kind.trim());
             list.push(
                 row([
@@ -323,7 +366,13 @@ fn columns_tab(ui: &mut Ui, d: &Designer) -> Node {
             .icon("plus")
             .with_label(),
     );
-    list.push(muted(t!("db.dcol_order_note").to_string()));
+    // Said of the system of the table: MySQL could move one, the designer
+    // does not.
+    list.push(muted(if d.dialect == protocol::Dialect::Mysql {
+        t!("db.dcol_added_at_end").to_string()
+    } else {
+        t!("db.dcol_order_note", system = d.dialect.label()).to_string()
+    }));
     column(list).spacing(6.0)
 }
 
@@ -530,26 +579,32 @@ fn general_tab(ui: &mut Ui, d: &Designer) -> Node {
     // The labels in a column of their own: the fields start at one place.
     const LABEL: f32 = 150.0;
     let line = |label: String, field: Node| row([cell(muted(label), LABEL), field]).spacing(8.0);
+    // A table that exists stays in its schema where it cannot move.
+    let schema = if d.creating || d.can_move() {
+        ui.input("table_schema", &d.schema_to, "", |t| {
+            say(DesignerMsg::TableSchema(t))
+        })
+    } else {
+        text(d.schema.clone())
+    };
     let mut list = vec![
-        line(
-            t!("db.dgen_schema").to_string(),
-            ui.input("table_schema", &d.schema_to, "", |t| {
-                say(DesignerMsg::TableSchema(t))
-            }),
-        ),
+        line(t!("db.dgen_schema").to_string(), schema),
         line(
             t!("db.dgen_name").to_string(),
             ui.input("table_name", &d.name, "", |t| {
                 say(DesignerMsg::TableName(t))
             }),
         ),
-        line(
-            t!("db.dgen_comment").to_string(),
-            ui.input("table_comment", &d.comment, "", |t| {
-                say(DesignerMsg::TableComment(t))
-            }),
-        ),
     ];
+    if !d.has_comments() {
+        return column(list).spacing(8.0);
+    }
+    list.push(line(
+        t!("db.dgen_comment").to_string(),
+        ui.input("table_comment", &d.comment, "", |t| {
+            say(DesignerMsg::TableComment(t))
+        }),
+    ));
     // The comments of the columns: here, so that the columns tab has the
     // room for their names and types.
     let columns: Vec<(usize, &crate::database::designer::EditColumn)> = d
@@ -583,7 +638,13 @@ fn sql_tab(d: &Designer) -> Node {
     if statements.is_empty() {
         return muted(t!("db.dsql_none").to_string());
     }
-    let mut list = vec![muted(t!("db.dsql_hint").to_string())];
+    // MySQL commits each change of structure at once: no all or nothing.
+    let hint = if d.dialect == protocol::Dialect::Mysql {
+        t!("db.dsql_hint_mysql")
+    } else {
+        t!("db.dsql_hint")
+    };
+    let mut list = vec![muted(hint.to_string())];
     for statement in statements {
         list.push(text(format!("{statement};")).style(TextStyle::Mono));
     }
@@ -609,6 +670,20 @@ pub fn clean_statement(dialect: protocol::Dialect, table: &str) -> String {
         protocol::Dialect::Sqlite => "VACUUM".to_string(),
         protocol::Dialect::Duckdb => "CHECKPOINT".to_string(),
         _ => format!("VACUUM {table}"),
+    }
+}
+
+/// The statement that drops an index (MySQL: from its table).
+pub fn drop_index_statement(dialect: protocol::Dialect, i: &protocol::IndexHealth) -> String {
+    let q = |name: &str| protocol::quote_ident_in(dialect, name);
+    match dialect {
+        protocol::Dialect::Mysql => format!(
+            "DROP INDEX {} ON {}.{};",
+            q(&i.name),
+            q(&i.schema),
+            q(&i.table)
+        ),
+        _ => format!("DROP INDEX {}.{};", q(&i.schema), q(&i.name)),
     }
 }
 
@@ -687,14 +762,12 @@ fn roles(ui: &mut Ui, view: &HealthView, list: &mut Vec<Node>) {
         if !r.login {
             flags.push(t!("db.roles_no_login").to_string());
         }
-        let mut head = vec![
-            text(r.name.clone()).style(TextStyle::Bold),
-            muted(flags.join(", ")),
-        ];
+        // The name and its buttons on a line (they stay in the window), what
+        // it may do under them.
+        let mut head = vec![text(r.name.clone()).style(TextStyle::Bold), fill()];
+        let mut says = flags;
         if !r.member_of.is_empty() {
-            head.push(muted(
-                t!("db.roles_member_of", roles = r.member_of.join(", ")).to_string(),
-            ));
+            says.push(t!("db.roles_member_of", roles = r.member_of.join(", ")).to_string());
         }
         head.push(ui.tool(
             t!("db.roles_grant").to_string(),
@@ -705,6 +778,9 @@ fn roles(ui: &mut Ui, view: &HealthView, list: &mut Vec<Node>) {
             DbMsg::HealthToConsole(drop_role_statement(view.dialect, &r.name)),
         ));
         list.push(row(head).spacing(10.0));
+        if !says.is_empty() {
+            list.push(muted(says.join(" · ")));
+        }
         if r.grants.is_empty() {
             list.push(muted(t!("db.roles_no_grants").to_string()));
         }
@@ -835,17 +911,27 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
             const NAME: f32 = 130.0;
             const NUMBER: f32 = 58.0;
             const GAP: f32 = 6.0;
-            list.push(
-                row([
-                    cell(muted(t!("db.health_table").to_string()), NAME),
-                    cell(muted(t!("db.health_rows").to_string()), NUMBER),
-                    cell(muted(t!("db.health_size").to_string()), NUMBER),
-                    cell(muted(t!("db.health_dead").to_string()), NUMBER),
-                ])
-                .spacing(GAP),
-            );
+            // What the system says: only PostgreSQL counts dead rows and
+            // dates its cleaning; DuckDB gives no size of a table.
+            let postgres = view.dialect == protocol::Dialect::Postgres;
+            let sizes = view.dialect != protocol::Dialect::Duckdb;
+            let mut titles = vec![
+                cell(muted(t!("db.health_table").to_string()), NAME),
+                cell(muted(t!("db.health_rows").to_string()), NUMBER),
+            ];
+            if sizes {
+                titles.push(cell(muted(t!("db.health_size").to_string()), NUMBER));
+            }
+            if postgres {
+                titles.push(cell(muted(t!("db.health_dead").to_string()), NUMBER));
+            }
+            list.push(row(titles).spacing(GAP));
             for t in &data.tables {
-                let qualified = format!("{}.{}", quote_ident(&t.schema), quote_ident(&t.name));
+                let qualified = format!(
+                    "{}.{}",
+                    protocol::quote_ident_in(view.dialect, &t.schema),
+                    protocol::quote_ident_in(view.dialect, &t.name)
+                );
                 let dirty = t.dead_rows > 1000 && t.dead_rows * 5 > t.rows.max(1);
                 let free = view.running.is_none();
                 let when = |date: &str| {
@@ -855,36 +941,39 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
                         date.to_string()
                     }
                 };
-                list.push(
-                    row([
-                        cell(text(format!("{}.{}", t.schema, t.name)), NAME),
-                        cell(text(t.rows.to_string()), NUMBER),
-                        cell(text(human_size(t.total_size)), NUMBER),
-                        cell(
-                            text(t.dead_rows.to_string()).style(if dirty {
-                                TextStyle::Error
-                            } else {
-                                TextStyle::Normal
-                            }),
-                            NUMBER,
-                        ),
-                        ui.button_if(
-                            clean_word(view.dialect),
-                            free.then(|| {
-                                DbMsg::HealthRun(clean_statement(view.dialect, &qualified))
-                            }),
-                        )
-                        .tooltip(t!("db.health_last_vacuum", when = when(&t.last_vacuum))),
-                        ui.button_if(
-                            "ANALYZE",
-                            free.then(|| {
-                                DbMsg::HealthRun(analyze_statement(view.dialect, &qualified))
-                            }),
-                        )
-                        .tooltip(t!("db.health_last_analyze", when = when(&t.last_analyze))),
-                    ])
-                    .spacing(GAP),
+                let mut line = vec![
+                    cell(text(format!("{}.{}", t.schema, t.name)), NAME),
+                    cell(text(t.rows.to_string()), NUMBER),
+                ];
+                if sizes {
+                    line.push(cell(text(human_size(t.total_size)), NUMBER));
+                }
+                if postgres {
+                    line.push(cell(
+                        text(t.dead_rows.to_string()).style(if dirty {
+                            TextStyle::Error
+                        } else {
+                            TextStyle::Normal
+                        }),
+                        NUMBER,
+                    ));
+                }
+                let mut clean = ui.button_if(
+                    clean_word(view.dialect),
+                    free.then(|| DbMsg::HealthRun(clean_statement(view.dialect, &qualified))),
                 );
+                let mut analyze = ui.button_if(
+                    "ANALYZE",
+                    free.then(|| DbMsg::HealthRun(analyze_statement(view.dialect, &qualified))),
+                );
+                if postgres {
+                    clean = clean.tooltip(t!("db.health_last_vacuum", when = when(&t.last_vacuum)));
+                    analyze =
+                        analyze.tooltip(t!("db.health_last_analyze", when = when(&t.last_analyze)));
+                }
+                line.push(clean);
+                line.push(analyze);
+                list.push(row(line).spacing(GAP));
             }
         }
         (Some(data), HealthTab::Indexes) => {
@@ -892,15 +981,16 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
             const TABLE: f32 = 150.0;
             const NUMBER: f32 = 64.0;
             const GAP: f32 = 6.0;
-            list.push(
-                row([
-                    cell(muted(t!("db.health_index").to_string()), NAME),
-                    cell(muted(t!("db.health_table").to_string()), TABLE),
-                    cell(muted(t!("db.health_size").to_string()), NUMBER),
-                    cell(muted(t!("db.health_scans").to_string()), NUMBER),
-                ])
-                .spacing(GAP),
-            );
+            let sizes = view.dialect != protocol::Dialect::Duckdb;
+            let mut titles = vec![
+                cell(muted(t!("db.health_index").to_string()), NAME),
+                cell(muted(t!("db.health_table").to_string()), TABLE),
+            ];
+            if sizes {
+                titles.push(cell(muted(t!("db.health_size").to_string()), NUMBER));
+            }
+            titles.push(cell(muted(t!("db.health_scans").to_string()), NUMBER));
+            list.push(row(titles).spacing(GAP));
             for i in &data.indexes {
                 let mut line = vec![
                     cell(
@@ -912,16 +1002,18 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
                         NAME,
                     ),
                     cell(text(format!("{}.{}", i.schema, i.table)), TABLE),
-                    cell(text(human_size(i.size)), NUMBER),
-                    cell(
-                        text(if i.scans < 0 {
-                            "–".to_string()
-                        } else {
-                            i.scans.to_string()
-                        }),
-                        NUMBER,
-                    ),
                 ];
+                if sizes {
+                    line.push(cell(text(human_size(i.size)), NUMBER));
+                }
+                line.push(cell(
+                    text(if i.scans < 0 {
+                        "–".to_string()
+                    } else {
+                        i.scans.to_string()
+                    }),
+                    NUMBER,
+                ));
                 // Never read: in red, and its DROP to read in the console.
                 if i.unused() {
                     line.push(ui.icon_tool(
@@ -931,11 +1023,7 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
                             t!("db.health_unused"),
                             t!("db.health_drop_in_console")
                         ),
-                        DbMsg::HealthToConsole(format!(
-                            "DROP INDEX {}.{};",
-                            quote_ident(&i.schema),
-                            quote_ident(&i.name)
-                        )),
+                        DbMsg::HealthToConsole(drop_index_statement(view.dialect, i)),
                     ));
                 }
                 list.push(row(line).spacing(GAP));
@@ -949,6 +1037,12 @@ pub fn health(ui: &mut Ui, view: &HealthView) -> Node {
     ];
     if let Some(running) = &view.running {
         body.push(muted(running.clone()));
+    }
+    if let Some(done) = &view.done {
+        body.push(ardoise_plugin::ui::notice(
+            t!("db.health_done", statement = done.as_str()).to_string(),
+            ardoise_plugin::ui::Tone::Good,
+        ));
     }
     if let Some(error) = &view.error {
         body.push(text(error.clone()).style(TextStyle::Error));
@@ -981,11 +1075,15 @@ pub fn import(ui: &mut Ui, im: &Import) -> Node {
                 b.button_style(ButtonStyle::Ghost)
             }
         };
+        // The format and how its fields are cut; then what the lines say:
+        // each on a line of its own, held in the width of the window.
         let mut line = vec![
             format(ui, "CSV", Format::Csv),
             format(ui, "JSON", Format::Json),
         ];
+        let mut checks = Vec::new();
         if im.format == Format::Csv {
+            line.push(muted(t!("db.import_delimiter").to_string()));
             for delimiter in DELIMITERS {
                 let b = ui.button(delimiter_name(delimiter), DbMsg::ImportDelimiter(delimiter));
                 line.push(if im.delimiter == delimiter {
@@ -994,42 +1092,59 @@ pub fn import(ui: &mut Ui, im: &Import) -> Node {
                     b.button_style(ButtonStyle::Ghost)
                 });
             }
-            line.push(ui.checkbox(
+            checks.push(ui.checkbox(
                 "header",
                 t!("db.import_header"),
                 im.header,
                 DbMsg::ImportHeader,
             ));
         }
-        line.push(ui.checkbox(
+        checks.push(ui.checkbox(
             "empty_null",
             t!("db.import_empty_null"),
             im.empty_null,
             DbMsg::ImportEmptyNull,
         ));
         body.push(row(line).spacing(6.0));
+        body.push(row(checks).spacing(16.0));
         if im.format == Format::Csv {
-            let mut encodings = vec![muted(t!("db.import_encoding").to_string())];
-            for encoding in ENCODINGS {
-                let b = ui.button(encoding.label(), DbMsg::ImportEncoding(encoding));
-                let on = im.encoding == encoding
-                    || (encoding == crate::encoding::Encoding::Utf8
-                        && im.encoding == crate::encoding::Encoding::Utf8Bom);
-                encodings.push(if on {
-                    b.button_style(ButtonStyle::Primary)
-                } else {
-                    b.button_style(ButtonStyle::Ghost)
-                });
-            }
-            body.push(row(encodings).spacing(4.0));
+            // A list: the seven buttons went out of the window.
+            let shown = if im.encoding == crate::encoding::Encoding::Utf8Bom {
+                crate::encoding::Encoding::Utf8
+            } else {
+                im.encoding
+            };
+            let labels: Vec<String> = ENCODINGS.iter().map(|e| e.label().to_string()).collect();
+            body.push(
+                row([
+                    muted(t!("db.import_encoding").to_string()),
+                    ui.select(
+                        "encoding",
+                        labels,
+                        Some(shown.label().to_string()),
+                        |label| {
+                            let picked = ENCODINGS
+                                .into_iter()
+                                .find(|e| e.label() == label)
+                                .unwrap_or(crate::encoding::Encoding::Utf8);
+                            DbMsg::ImportEncoding(picked)
+                        },
+                    )
+                    .width(200.0),
+                ])
+                .spacing(8.0),
+            );
         }
         // Each field of the file goes to a column, or is left out.
         let skip = t!("db.import_skip").to_string();
         let mut choices = vec![skip.clone()];
         choices.extend(im.targets.iter().map(|t| t.name.clone()));
+        // In columns: each list under the other.
+        const FIELD: f32 = 170.0;
+        const EXAMPLE: f32 = 190.0;
         let mut map = vec![row([
-            muted(t!("db.import_field").to_string()),
-            muted(t!("db.import_example").to_string()),
+            cell(muted(t!("db.import_field").to_string()), FIELD),
+            cell(muted(t!("db.import_example").to_string()), EXAMPLE),
             muted(t!("db.import_column").to_string()),
         ])
         .spacing(10.0)];
@@ -1050,8 +1165,8 @@ pub fn import(ui: &mut Ui, im: &Import) -> Node {
             let skip_label = skip.clone();
             map.push(
                 row([
-                    text(name.clone()).style(TextStyle::Bold),
-                    muted(example),
+                    cell(text(name.clone()).style(TextStyle::Bold), FIELD),
+                    cell(muted(example), EXAMPLE),
                     ui.select(
                         &format!("map_{i}"),
                         choices.clone(),
@@ -1068,16 +1183,29 @@ pub fn import(ui: &mut Ui, im: &Import) -> Node {
         body.push(text(error.clone()).style(TextStyle::Error));
     }
     if let Some(n) = im.imported {
-        body.push(text(t!("db.import_done", n = n).to_string()));
+        body.push(text(crate::database::counted("db.import_done", n)));
     }
-    let ready = im.path.is_some() && im.mapping.iter().any(Option::is_some) && !im.running;
+    // Done, it is not run twice by a second click (a file picked again runs
+    // again).
+    let ready = im.path.is_some()
+        && im.mapping.iter().any(Option::is_some)
+        && !im.running
+        && im.imported.is_none();
     if im.running {
         body.push(muted(t!("db.import_running").to_string()));
     }
     body.push(footer(
         [],
         [
-            ui.button(t!("db.cancel_dialog").to_string(), DbMsg::ImportClose),
+            ui.button(
+                if im.imported.is_some() {
+                    t!("db.close")
+                } else {
+                    t!("db.cancel_dialog")
+                }
+                .to_string(),
+                DbMsg::ImportClose,
+            ),
             ui.button_if(
                 t!("db.import_run").to_string(),
                 ready.then_some(DbMsg::ImportRun),
@@ -1108,7 +1236,28 @@ pub fn copy(ui: &mut Ui, state: &State, copy: &CopyTable) -> Node {
             }),
         )
     };
-    let ready = copy.dest.is_some() && !copy.name.trim().is_empty() && !copy.running;
+    // A table of that name already where it goes: said before, not after.
+    let taken = copy.dest.is_some_and(|dest| {
+        let Some(crate::database::Tree::Loaded(databases)) = state.trees.get(&dest) else {
+            return false;
+        };
+        let postgres = state
+            .connection(dest)
+            .is_some_and(|c| c.dialect == crate::database::protocol::Dialect::Postgres);
+        let wanted = copy.name.trim();
+        crate::app::copy_database(databases, &copy.database)
+            .and_then(|d| d.schemas.iter().find(|s| s.name == copy.schema))
+            .is_some_and(|s| {
+                s.tables.iter().any(|t| {
+                    if postgres {
+                        t.name == wanted
+                    } else {
+                        t.name.eq_ignore_ascii_case(wanted)
+                    }
+                })
+            })
+    });
+    let ready = copy.dest.is_some() && !copy.name.trim().is_empty() && !copy.running && !taken;
     let mut body = vec![labelled(
         t!("db.copy_to").to_string(),
         ui.select("copy_dest", options, chosen, move |label| {
@@ -1203,11 +1352,16 @@ pub fn copy(ui: &mut Ui, state: &State, copy: &CopyTable) -> Node {
     {
         body.push(muted(t!("db.copy_other_system").to_string()));
     }
+    if taken && copy.copied.is_none() {
+        body.push(
+            text(t!("db.copy_exists", name = copy.name.trim()).to_string()).style(TextStyle::Error),
+        );
+    }
     if let Some(error) = &copy.error {
         body.push(text(error.clone()).style(TextStyle::Error));
     }
     if let Some(rows) = copy.copied {
-        body.push(text(t!("db.copy_done", n = rows).to_string()));
+        body.push(text(crate::database::counted("db.copy_done", rows)));
     }
     if copy.running {
         body.push(muted(t!("db.copy_running").to_string()));
@@ -1215,7 +1369,15 @@ pub fn copy(ui: &mut Ui, state: &State, copy: &CopyTable) -> Node {
     body.push(footer(
         [],
         [
-            ui.button(t!("db.cancel_dialog").to_string(), DbMsg::CopyClose),
+            // Done: nothing left to cancel.
+            ui.button(
+                if copy.copied.is_some() {
+                    t!("db.close").to_string()
+                } else {
+                    t!("db.cancel_dialog").to_string()
+                },
+                DbMsg::CopyClose,
+            ),
             ui.button_if(
                 t!("db.copy_run").to_string(),
                 ready.then_some(DbMsg::CopyRun),
@@ -1255,6 +1417,16 @@ pub fn backup(ui: &mut Ui, b: &crate::database::Backup) -> Node {
             b.spec.data_only,
             BackupFlag::DataOnly,
         ));
+        // A SQL file drops what it makes, if asked, when it is run: the
+        // compressed one is told so when it is restored.
+        if b.spec.format == "plain" {
+            options.push(flag(
+                ui,
+                t!("db.backup_clean").to_string(),
+                b.spec.clean,
+                BackupFlag::Clean,
+            ));
+        }
     }
     if postgres {
         options.push(flag(
@@ -1270,13 +1442,16 @@ pub fn backup(ui: &mut Ui, b: &crate::database::Backup) -> Node {
             BackupFlag::NoPrivileges,
         ));
     }
-    if b.restore && postgres {
+    // A SQL file is run as it is: what it drops first is in it.
+    if b.restore && postgres && !b.sql_file {
         options.push(flag(
             ui,
             t!("db.restore_clean").to_string(),
             b.spec.clean,
             BackupFlag::Clean,
         ));
+    }
+    if b.restore && postgres {
         options.push(flag(
             ui,
             t!("db.restore_single").to_string(),
@@ -1300,7 +1475,9 @@ pub fn backup(ui: &mut Ui, b: &crate::database::Backup) -> Node {
         ])
         .spacing(8.0),
     ];
-    if b.restore && b.spec.clean {
+    if b.restore && b.sql_file {
+        body.push(muted(t!("db.restore_sql_as_is").to_string()));
+    } else if b.restore && b.spec.clean {
         body.push(text(t!("db.restore_warning_clean").to_string()).style(TextStyle::Error));
     }
     if let Some(error) = &b.error {
@@ -1308,7 +1485,7 @@ pub fn backup(ui: &mut Ui, b: &crate::database::Backup) -> Node {
     }
     if let Some(said) = &b.done {
         body.push(text(if b.restore {
-            t!("db.restore_done", kind = said.as_str()).to_string()
+            said.clone()
         } else {
             t!("db.backup_done", size = said.as_str()).to_string()
         }));
@@ -1324,7 +1501,16 @@ pub fn backup(ui: &mut Ui, b: &crate::database::Backup) -> Node {
     body.push(footer(
         [],
         [
-            ui.button(t!("db.cancel_dialog").to_string(), DbMsg::BackupClose),
+            // Once done there is nothing left to cancel.
+            ui.button(
+                if b.done.is_some() {
+                    t!("db.close")
+                } else {
+                    t!("db.cancel_dialog")
+                }
+                .to_string(),
+                DbMsg::BackupClose,
+            ),
             ui.button_if(
                 run.to_string(),
                 (b.path.is_some() && !b.running).then_some(DbMsg::BackupRun),
@@ -1366,12 +1552,15 @@ pub fn small(ui: &mut Ui, state: &State) -> Node {
         return column(out).spacing(12.0);
     }
     if let Some(s) = &state.search_all {
-        let field = ui.input(
-            "search_all_text",
-            &s.text,
-            t!("db.search_all_hint"),
-            DbMsg::SearchAllText,
-        );
+        let field = ui
+            .input(
+                "search_all_text",
+                &s.text,
+                t!("db.search_all_hint"),
+                DbMsg::SearchAllText,
+            )
+            // Typed in at once, as the window opens.
+            .focused();
         let mut out = vec![ui.submit(field, DbMsg::SearchAllRun)];
         if s.running {
             out.push(muted(t!("db.loading").to_string()));
@@ -1385,9 +1574,13 @@ pub fn small(ui: &mut Ui, state: &State) -> Node {
                 let mut list = Vec::new();
                 for (at, hit) in hits.iter().enumerate() {
                     list.push(
+                        // In columns: the buttons one under the other.
                         row([
-                            text(format!("{}.{}", hit.schema, hit.table)),
-                            muted(t!("db.search_all_rows", n = hit.count).to_string()),
+                            cell(text(format!("{}.{}", hit.schema, hit.table)), 260.0),
+                            cell(
+                                muted(crate::database::counted("db.search_all_rows", hit.count)),
+                                110.0,
+                            ),
                             ui.tool(t!("db.table_open").to_string(), DbMsg::SearchAllShow(at)),
                         ])
                         .spacing(10.0),
@@ -1513,12 +1706,14 @@ pub fn small(ui: &mut Ui, state: &State) -> Node {
         return column(out).spacing(12.0);
     }
     if let Some(n) = &state.new_schema {
-        let field = ui.input(
-            "schema_name",
-            &n.name,
-            t!("db.new_schema_name"),
-            DbMsg::SchemaName,
-        );
+        let field = ui
+            .input(
+                "schema_name",
+                &n.name,
+                t!("db.new_schema_name"),
+                DbMsg::SchemaName,
+            )
+            .focused();
         let mut out = vec![ui.submit(field, DbMsg::SchemaCreate)];
         if let Some(error) = &n.error {
             out.push(text(error.clone()).style(TextStyle::Error));
@@ -1591,9 +1786,10 @@ pub fn small(ui: &mut Ui, state: &State) -> Node {
                 .read_only()
                 .height(320.0),
         );
-        out.push(muted(
-            t!("db.text_size", n = view.text.chars().count()).to_string(),
-        ));
+        out.push(muted(crate::database::counted(
+            "db.text_size",
+            view.text.chars().count(),
+        )));
         let mut actions = Vec::new();
         if view.sql {
             actions.push(

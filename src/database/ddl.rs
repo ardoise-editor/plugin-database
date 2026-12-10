@@ -1014,8 +1014,34 @@ pub fn update_template(dialect: Dialect, schema: &str, table: &str, s: &Structur
     )
 }
 
+/// The statement that makes a schema (in MySQL, a database), quoted as
+/// its system quotes.
+pub fn create_schema(dialect: super::protocol::Dialect, name: &str) -> String {
+    format!(
+        "CREATE SCHEMA {}",
+        super::protocol::quote_ident_in(dialect, name.trim())
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_schema_is_made_in_the_quotes_of_its_system() {
+        use super::super::protocol::Dialect;
+        assert_eq!(
+            super::create_schema(Dialect::Mysql, " essai "),
+            "CREATE SCHEMA `essai`"
+        );
+        assert_eq!(
+            super::create_schema(Dialect::Postgres, "Sales"),
+            "CREATE SCHEMA \"Sales\""
+        );
+        assert_eq!(
+            super::create_schema(Dialect::Duckdb, "s"),
+            "CREATE SCHEMA \"s\""
+        );
+    }
+
     use super::*;
     use crate::database::protocol::{ColumnDef, ConstraintDef, IndexDef};
 

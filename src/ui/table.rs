@@ -119,15 +119,24 @@ fn the_grid(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
                 .get(&column.name)
                 .cloned()
                 .unwrap_or_default(),
-            // A date is picked in a column of dates, times or both only.
-            menu_off: if PickKind::of(&column.kind).is_none() {
-                vec!["menu:pick".to_string()]
-            } else {
-                Vec::new()
-            },
+            // A date is picked in a column of dates, times or both only;
+            // NULL is offered where it may go.
+            menu_off: [
+                (PickKind::of(&column.kind).is_none(), "menu:pick"),
+                (!column.nullable, "menu:null"),
+            ]
+            .into_iter()
+            .filter(|(off, _)| *off)
+            .map(|(_, action)| action.to_string())
+            .collect(),
         }
     });
-    let count = tab.pending.rows(page);
+    // Under an error, the rows of the last read are not shown.
+    let count = if tab.error.is_some() {
+        0
+    } else {
+        tab.pending.rows(page)
+    };
     let rows = (0..count).map(|r| {
         let state = if tab.pending.is_new(page, r) {
             RowState::New
@@ -204,6 +213,8 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         .filter(|(filter, _)| *filter == tab.where_clause() && !is_query)
         .map(|(_, total)| *total);
     let range = match shown {
+        // The rows of the last read are not shown under an error.
+        _ if tab.error.is_some() => String::new(),
         Some(page) if !page.rows.is_empty() => {
             let (from, to) = (page.offset + 1, page.offset + page.rows.len() as u64);
             match total {
@@ -298,12 +309,6 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         ui.button_if("⟳", (!tab.loading).then(|| DbMsg::Refresh(owned())))
             .tooltip(t!("db.reload_rows").to_string()),
     );
-    if !tab.hidden.is_empty() {
-        bar.push(ui.tool(
-            t!("db.show_columns", n = tab.hidden.len()).to_string(),
-            DbMsg::ShowColumns(owned()),
-        ));
-    }
     if tab.loading && tab.stop.is_some() {
         bar.push(
             ui.tool(t!("db.stop_load").to_string(), DbMsg::StopLoad(owned()))
@@ -312,16 +317,27 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         );
     }
     if tab.query.is_none() || tab.paged {
+        // The formats in the menu of one button: five buttons pushed the
+        // end of the bar out of a narrow tab.
         let ready = !tab.loading && tab.error.is_none();
-        for (label, format) in [
-            ("CSV", "csv"),
-            ("JSON", "json"),
-            ("SQL", "sql"),
-            ("XLSX", "xlsx"),
-            ("MD", "md"),
-        ] {
-            bar.push(ui.button_if(label, ready.then(|| DbMsg::Export(owned(), format))));
-        }
+        let formats = [
+            ("CSV", "csv", "table-2"),
+            ("JSON", "json", "code-xml"),
+            ("SQL (INSERT)", "sql", "database"),
+            ("Excel (XLSX)", "xlsx", "columns-2"),
+            ("Markdown", "md", "file-text"),
+        ]
+        .map(|(label, format, icon)| {
+            MenuItem::new(label, ui.act(DbMsg::Export(owned(), format))).icon(icon)
+        });
+        bar.push(
+            ardoise_plugin::ui::button(t!("db.export").to_string(), "")
+                .button_style(ardoise_plugin::ui::ButtonStyle::Ghost)
+                .icon("download")
+                .with_label()
+                .enabled(ready)
+                .dropdown(formats),
+        );
     }
     // The rows shown, and how many there are, last: as they change (a page
     // further on, the total counted), nothing of the bar moves.
@@ -332,6 +348,9 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
                 .tooltip(t!("db.count_rows").to_string()),
         );
     }
+    // All that is above the grid is one node: what comes and goes there (the
+    // changes waiting, a notice, the form, an error) leaves the grid in its
+    // place, and the grid keeps where it was scrolled to.
     let mut page = vec![row(bar).spacing(6.0)];
     page.extend(waiting);
     if !is_query {
@@ -358,9 +377,36 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         if tab.is_filtered() {
             line.push(ui.icon_tool("x", t!("db.close").to_string(), DbMsg::ClearFilter(owned())));
         }
+        // With the filters, what else leaves out of the grid: the bar keeps
+        // its width.
+        if !tab.hidden.is_empty() {
+            let label = match tab.hidden.len() {
+                1 => t!("db.show_column"),
+                n => t!("db.show_columns", n = n),
+            };
+            line.push(
+                ui.tool(label.to_string(), DbMsg::ShowColumns(owned()))
+                    .icon("eye")
+                    .with_label(),
+            );
+        }
         page.push(row(line).spacing(6.0));
     }
     page.push(separator());
+    // What went well is said apart from what went wrong.
+    if let Some(done) = &tab.done {
+        page.push(
+            row([
+                ardoise_plugin::ui::notice(done.clone(), ardoise_plugin::ui::Tone::Good),
+                ui.icon_tool(
+                    "x",
+                    t!("db.close").to_string(),
+                    DbMsg::DismissNotice(owned()),
+                ),
+            ])
+            .spacing(6.0),
+        );
+    }
     if let Some(notice) = &tab.notice {
         page.push(
             row([
@@ -385,11 +431,16 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         page.push(form(ui, path, tab, r));
         page.push(separator());
     }
-    page.push(match &tab.error {
-        Some(error) => text(error.clone()).style(TextStyle::Error),
-        None => the_grid(ui, path, tab),
-    });
-    column(page).spacing(6.0).padding(8.0)
+    if let Some(error) = &tab.error {
+        page.push(text(error.clone()).style(TextStyle::Error));
+    }
+    let mut whole = vec![column(page).spacing(6.0)];
+    // A filter typed under a column may be what failed: under an error, the
+    // grid stays for its fields.
+    if tab.error.is_none() || (tab.show_filters && tab.page.is_some()) {
+        whole.push(the_grid(ui, path, tab));
+    }
+    column(whole).spacing(6.0).padding(8.0)
 }
 
 /// A row as a form: a field for each column, typed by what it holds.
@@ -467,10 +518,14 @@ fn form(ui: &mut Ui, path: &Path, tab: &TableTab, r: usize) -> Node {
         if editable && col.nullable && !matches!(cell, Cell::Null) {
             control.push(ui.tool("NULL", DbMsg::FormNull(owned(), c)));
         }
-        let mut line = vec![
+        // The name and type in a box of one width: every field starts at
+        // the same place.
+        let mut line = vec![column([row([
             text(col.name.clone()).style(TextStyle::Bold),
             text(col.kind.clone()).style(TextStyle::Muted),
-        ];
+        ])
+        .spacing(8.0)])
+        .width(240.0)];
         line.extend(control);
         fields.push(row(line).spacing(8.0));
     }
@@ -483,7 +538,8 @@ fn form(ui: &mut Ui, path: &Path, tab: &TableTab, r: usize) -> Node {
             ui.icon_tool("x", t!("db.close").to_string(), DbMsg::CloseForm(owned())),
         ])
         .spacing(6.0),
-        scroll(column(fields).spacing(6.0)).height(320.0),
+        // As high as its fields, up to a part of the tab.
+        scroll(column(fields).spacing(6.0)).height((35.0 * page.columns.len() as f32).min(320.0)),
     ])
     .spacing(6.0)
 }
@@ -521,13 +577,17 @@ fn preview(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
         lines.push(
             text(protocol::display_change(
                 change,
+                tab.dialect,
                 &table.schema,
                 &table.table,
             ))
             .style(TextStyle::Mono),
         );
     }
-    scroll(column(lines).spacing(6.0)).height(280.0)
+    // As high as what it says, up to a part of the tab: the grid stays in
+    // sight under a change or two.
+    let high = 70.0 + 24.0 * changes.len().max(1) as f32;
+    scroll(column(lines).spacing(6.0)).height(high.min(280.0))
 }
 
 /// A month to pick a day in, and a time to type, as the column asks.
@@ -543,31 +603,40 @@ fn date_picker(ui: &mut Ui, path: &Path, picker: &crate::database::grid::Picker)
         let month = format!("{name} {}", picker.year);
         out.push(
             row([
-                ui.tool("‹", DbMsg::PickerShift(owned(), -1)),
+                // A year at a time too: a date of birth is decades away.
+                ui.tool("«", DbMsg::PickerShift(owned(), -12))
+                    .tooltip(t!("db.year_previous").to_string()),
+                ui.tool("‹", DbMsg::PickerShift(owned(), -1))
+                    .tooltip(t!("db.month_previous").to_string()),
                 text(month).style(TextStyle::Bold),
-                ui.tool("›", DbMsg::PickerShift(owned(), 1)),
+                ui.tool("›", DbMsg::PickerShift(owned(), 1))
+                    .tooltip(t!("db.month_next").to_string()),
+                ui.tool("»", DbMsg::PickerShift(owned(), 12))
+                    .tooltip(t!("db.year_next").to_string()),
                 ui.tool(t!("db.today").to_string(), DbMsg::PickerToday(owned())),
             ])
             .spacing(6.0),
         );
-        // The weeks of the month, Monday first, under the names of the days.
+        // The weeks of the month, Monday first, under the names of the days:
+        // each in a box of one width, so that a day is under its name.
+        let boxed = |node: Node| column([node]).width(48.0);
         let weekdays = t!("db.weekdays").to_string();
         out.push(
             row(weekdays
                 .split(',')
-                .map(|d| text(format!("{d:>2}")).style(TextStyle::Muted)))
-            .spacing(8.0),
+                .map(|d| boxed(text(format!("  {d}")).style(TextStyle::Muted))))
+            .spacing(2.0),
         );
         let first = picker.first_weekday() as usize;
         let days = picker.days_in_month() as usize;
-        let mut cells: Vec<Node> = (0..first).map(|_| text("   ")).collect();
+        let mut cells: Vec<Node> = (0..first).map(|_| boxed(text(""))).collect();
         for day in 1..=days {
             let label = if picker.day == Some(day as u32) {
-                format!("[{day:>2}]")
+                format!("[{day}]")
             } else {
-                format!("{day:>2}")
+                day.to_string()
             };
-            cells.push(ui.tool(label, DbMsg::PickerDay(owned(), day as u32)));
+            cells.push(boxed(ui.tool(label, DbMsg::PickerDay(owned(), day as u32))));
         }
         let mut weeks = Vec::new();
         let mut it = cells.into_iter().peekable();

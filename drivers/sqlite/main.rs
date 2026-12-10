@@ -105,6 +105,11 @@ fn clean(error: rusqlite::Error) -> String {
     ) {
         return "the query was stopped: it ran past the time limit".to_string();
     }
+    // What SQLite says alone: the statement it is in is known (shown with
+    // its number), it was written out in full after it.
+    if let rusqlite::Error::SqlInputError { msg, .. } = &error {
+        return msg.clone();
+    }
     error.to_string()
 }
 
@@ -709,16 +714,23 @@ impl Engine for Session {
                 .conn
                 .prepare(&format!("PRAGMA table_info({})", quote(&table.name)))
                 .map_err(clean)?;
-            let found: Vec<(String, String)> = s
-                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            let found: Vec<(String, String, i64)> = s
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                })
                 .map_err(clean)?
                 .collect::<Result<_, _>>()
                 .map_err(clean)?;
-            columns.extend(found.into_iter().map(|(name, kind)| TableColumn {
+            columns.extend(found.into_iter().map(|(name, kind, pk)| TableColumn {
                 schema: "main".into(),
                 table: table.name.clone(),
                 name,
                 kind,
+                key: pk > 0,
             }));
             let mut s = self
                 .conn
@@ -1109,9 +1121,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(done["applied"], 1);
+        // The app names the place as PostgreSQL does.
         let done = apply(
             "loose",
-            json!({"kind": "delete", "key": [["rowid", "2"]], "set": [],
+            json!({"kind": "delete", "key": [["ctid", "2"]], "set": [],
                    "original": [["a", "2"], ["b", "z"]]}),
         )
         .unwrap();
@@ -1338,6 +1351,19 @@ mod tests {
     }
 
     #[test]
+    fn a_mistake_is_said_without_the_whole_statement_after_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a)").unwrap();
+        let said = clean(conn.execute_batch("CREATE TABLE t (b)").unwrap_err());
+        assert_eq!(said, "table t already exists");
+        let said = clean(conn.prepare("SELEC 1").unwrap_err());
+        assert!(
+            said.contains("syntax error") && !said.contains("offset"),
+            "{said}"
+        );
+    }
+
+    #[test]
     fn a_dump_restores_into_an_empty_file_with_the_same_rows() {
         let (dir, path) = database();
         let sql = dir.path().join("backup.sql");
@@ -1528,5 +1554,10 @@ mod tests {
         assert!(columns
             .iter()
             .any(|c| c.table == "customers" && c.name == "note"));
+        // The key is the one of the table.
+        assert!(columns
+            .iter()
+            .filter(|c| c.table == "customers")
+            .all(|c| c.key == (c.name == "id")));
     }
 }

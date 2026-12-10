@@ -155,7 +155,8 @@ impl App {
             Some(found) => found,
             None => {
                 self.db_counter += 1;
-                let title = format!("{} {}", t!("db.result"), self.db_counter);
+                self.db_results += 1;
+                let title = format!("{} {}", t!("db.result"), self.db_results);
                 (
                     PathBuf::from(format!("db://{}/{title}", self.db_counter)),
                     title,
@@ -388,6 +389,7 @@ impl App {
     /// `pick`: without a data source chosen, the first one is taken (not
     /// for a file to run: it runs only where the user said).
     pub(super) fn db_show_console(&mut self, pick: bool) -> Task<Message> {
+        let was_open = self.db.console.open;
         self.db.console.open = true;
         // One tool panel at the bottom.
         self.plugin_bottom_yield();
@@ -395,10 +397,34 @@ impl App {
             let first = self.db.connections.first().map(|c| c.id);
             self.db.use_console_connection(first);
         }
+        // Opened: on the data source last worked in (a table of DuckDB in
+        // front, the console is DuckDB's), unless it is busy on its own.
+        let last = self
+            .db
+            .last_conn
+            .filter(|id| self.db.connection(*id).is_some());
+        if let Some(last) =
+            last.filter(|id| pick && !was_open && Some(*id) != self.db.console.connection)
+        {
+            if self.db_console_busy().is_none() {
+                self.db.console.database.clear();
+                self.db.console.in_transaction = false;
+                self.db.use_console_connection(Some(last));
+            }
+        }
         if self.db.driver == Driver::Unknown {
             return Task::batch([self.db_probe_driver(), self.db_console_catalog()]);
         }
         self.db_console_catalog()
+    }
+
+    /// Puts the console on a connection and a database (what is sent to it
+    /// is written for them). A console busy on another stays, and says why.
+    pub(super) fn db_console_to(&mut self, conn: u64, database: String) -> Task<Message> {
+        self.db.last_conn = Some(conn);
+        let on = self.db_message(DbMsg::ConsoleConnection(conn));
+        let into = self.db_message(DbMsg::ConsoleDatabase(database));
+        Task::batch([on, into])
     }
 
     /// The tables and columns of the console's data source, read if they are
@@ -921,6 +947,15 @@ impl App {
             }
             DbMsg::Picked(picked) => {
                 self.db.tree_picked = Some(picked.clone());
+                self.db.last_conn = Some(match &picked {
+                    database::Picked::Connection(id)
+                    | database::Picked::Database(id, ..)
+                    | database::Picked::Schema(id, ..)
+                    | database::Picked::Table(id, ..)
+                    | database::Picked::Routine(id, ..)
+                    | database::Picked::Sequence(id, ..)
+                    | database::Picked::Type(id, ..) => *id,
+                });
                 match picked {
                     database::Picked::Table(id, database, schema, table, _) => {
                         self.db_message(DbMsg::OpenTable(id, database, schema, table))
@@ -1610,6 +1645,9 @@ impl App {
             DbMsg::GridMenu(path, action, row, col) => self.db_grid_menu(path, &action, row, col),
             DbMsg::Select(path, row, col) => {
                 self.db.console.editor_focused = false;
+                if let Some(conn) = self.db_tabs.get(&path).map(|t| t.conn) {
+                    self.db.last_conn = Some(conn);
+                }
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
                     // A click elsewhere ends what was typed.
                     if tab
@@ -1763,10 +1801,16 @@ impl App {
                     None => Task::none(),
                 };
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
-                    tab.notice = Some(match done.result {
-                        Ok(file) => t!("db.exported", path = file.as_str()).to_string(),
-                        Err(error) => error,
-                    });
+                    match done.result {
+                        Ok(file) => {
+                            tab.done = Some(t!("db.exported", path = file.as_str()).to_string());
+                            tab.notice = None;
+                        }
+                        Err(error) => {
+                            tab.notice = Some(error);
+                            tab.done = None;
+                        }
+                    }
                 }
                 log
             }
@@ -2174,6 +2218,7 @@ impl App {
             DbMsg::DismissNotice(path) => {
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
                     tab.notice = None;
+                    tab.done = None;
                 }
                 Task::none()
             }
