@@ -341,10 +341,11 @@ fn a_click_gives_the_focus_to_a_cell_and_moves_it() {
     assert_eq!(app.db_tabs[&path].selected, Some((0, 1)));
 }
 
-/// The editor was asked to show the console.
+/// The editor was asked to show the console, as a tab.
 fn console_shown(app: &App) -> bool {
     app.effects
-        .contains(&crate::task::Effect::ShowPanel(crate::CONSOLE.into()))
+        .iter()
+        .any(|e| matches!(e, crate::task::Effect::OpenTab(id, _, _) if id == crate::CONSOLE))
 }
 
 #[test]
@@ -388,10 +389,8 @@ fn the_console_opens_on_the_first_data_source_and_closes() {
         app.db.console.connection,
         app.db.connections.first().map(|c| c.id)
     );
-    // It takes the room under the editor.
-    assert!(app
-        .effects
-        .contains(&crate::task::Effect::ShowPanel(crate::CONSOLE.into())));
+    // It opens as a tab among the files.
+    assert!(console_shown(&app));
     let _ = app.update(Message::Db(DbMsg::ToggleConsole));
     assert!(!app.db.console.open);
 }

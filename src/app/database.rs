@@ -406,8 +406,7 @@ impl App {
     pub(super) fn db_show_console(&mut self, pick: bool) -> Task<Message> {
         let was_open = self.db.console.open;
         self.db.console.open = true;
-        // One tool panel at the bottom.
-        self.plugin_bottom_yield();
+        self.open_console_tab();
         if pick && self.db.console.connection.is_none() {
             let first = self.db.connections.first().map(|c| c.id);
             self.db.use_console_connection(first);

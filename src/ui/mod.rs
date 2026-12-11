@@ -386,7 +386,6 @@ impl Shared {
             Effect::Copy(text) => self.host.copy(text),
             Effect::Say(text, true) => self.host.error(text),
             Effect::Say(text, false) => self.host.notify(text),
-            Effect::ShowPanel(panel) => self.host.show_panel(&panel),
         }
     }
 
@@ -420,9 +419,11 @@ impl Shared {
         let mut ui = Ui::new(dark);
         drawn.push((crate::TREE.into(), tree::view(&mut ui, &state.app)));
         panels.insert(crate::TREE.to_string(), ui);
-        let mut ui = Ui::new(dark);
-        drawn.push((crate::CONSOLE.into(), console::view(&mut ui, &state.app)));
-        panels.insert(crate::CONSOLE.to_string(), ui);
+        if state.app.db.console.open {
+            let mut ui = Ui::new(dark);
+            drawn.push((crate::CONSOLE.into(), console::view(&mut ui, &state.app)));
+            panels.insert(crate::CONSOLE.to_string(), ui);
+        }
         let tabs: Vec<(PathBuf, String)> = state
             .app
             .tab_ids
@@ -700,13 +701,7 @@ impl Plugin for DbPlugin {
         let shared = self.shared();
         match command {
             "database.show" => host.show_panel(crate::TREE),
-            "database.console" => {
-                let open = lock(&shared.state).app.db.console.open;
-                if !open {
-                    shared.dispatch(Message::Db(DbMsg::ToggleConsole));
-                }
-                host.show_panel(crate::CONSOLE);
-            }
+            "database.console" => shared.dispatch(Message::Db(DbMsg::ShowConsole)),
             "database.add" => shared.dispatch(Message::Db(DbMsg::OpenDialog(None))),
             "database.run_file" => {
                 let me = shared.clone();
@@ -784,7 +779,7 @@ impl Plugin for DbPlugin {
                 shared.host.close_tab(panel);
                 return;
             }
-            if panel != crate::TREE && panel != crate::CONSOLE {
+            if panel != crate::TREE {
                 state.open_tabs.insert(panel.to_string());
                 if let Some(path) = state.app.path_of(panel) {
                     state.app.current_file = Some(path);
@@ -794,13 +789,6 @@ impl Plugin for DbPlugin {
         shared.render();
     }
 
-    fn panel_closed(&mut self, _: &Host, panel: &str) {
-        let shared = self.shared();
-        if panel == crate::CONSOLE && lock(&shared.state).app.db.console.open {
-            shared.dispatch(Message::Db(DbMsg::ToggleConsole));
-        }
-    }
-
     fn tab_closed(&mut self, _: &Host, tab: &str) {
         let shared = self.shared();
         let (path, was_open) = {
@@ -808,6 +796,13 @@ impl Plugin for DbPlugin {
             let was_open = state.open_tabs.remove(tab);
             (state.app.path_of(tab), was_open)
         };
+        // The console is a tab: closing it closes the console.
+        if tab == crate::CONSOLE {
+            if lock(&shared.state).app.db.console.open {
+                shared.dispatch(Message::Db(DbMsg::ToggleConsole));
+            }
+            return;
+        }
         if let Some(path) = path {
             {
                 let mut state = lock(&shared.state);
