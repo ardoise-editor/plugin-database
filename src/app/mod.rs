@@ -412,9 +412,11 @@ impl App {
         }
     }
 
-    /// The console takes the room under the editor.
-    pub fn plugin_bottom_yield(&mut self) {
-        self.effects.push(Effect::ShowPanel(crate::CONSOLE.into()));
+    /// The console is a tab among the files: opened, or brought in front.
+    pub fn open_console_tab(&mut self) {
+        let title = t!("db.console").to_string();
+        self.effects
+            .push(Effect::OpenTab(crate::CONSOLE.into(), title, None));
     }
 }
 

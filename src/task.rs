@@ -18,8 +18,6 @@ pub enum Effect {
     Copy(String),
     /// Says something: the text, and whether it is an error.
     Say(String, bool),
-    /// Shows a panel of the plugin.
-    ShowPanel(String),
 }
 
 pub enum Task<M> {
