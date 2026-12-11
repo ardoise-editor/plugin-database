@@ -277,6 +277,11 @@ pub fn needs_quotes(name: &str) -> bool {
     !plain || KEYWORDS.contains(&name.to_uppercase().as_str())
 }
 
+/// Whether a word is a keyword of SQL (`select`, `where`), whatever its case.
+pub fn is_keyword(word: &str) -> bool {
+    KEYWORDS.contains(&word.to_uppercase().as_str())
+}
+
 pub fn quoted(name: &str, dialect: Dialect) -> String {
     if needs_quotes(name) {
         super::protocol::quote_ident_in(dialect, name)

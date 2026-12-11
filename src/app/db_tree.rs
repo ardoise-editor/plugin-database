@@ -84,6 +84,7 @@ impl App {
                             return Task::effect(crate::task::Effect::OpenTab(
                                 crate::ui::DIAGRAM.into(),
                                 title,
+                                None,
                             ));
                         }
                     }

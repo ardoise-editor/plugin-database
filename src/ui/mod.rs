@@ -375,9 +375,9 @@ impl Shared {
 
     fn effect(&self, effect: Effect) {
         match effect {
-            Effect::OpenTab(id, title) => {
+            Effect::OpenTab(id, title, tint) => {
                 lock(&self.state).open_tabs.insert(id.clone());
-                let _ = self.host.open_tab(&id, title);
+                let _ = self.host.open_tab_tinted(&id, title, tint);
             }
             Effect::CloseTab(id) => {
                 lock(&self.state).open_tabs.remove(&id);
@@ -888,12 +888,18 @@ impl Plugin for DbPlugin {
     }
 
     fn completion(&mut self, _: &Host, params: &CompletionParams) -> Result<Completions, String> {
-        if params.panel != crate::CONSOLE {
-            return Ok(Completions::default());
-        }
         let shared = self.shared();
         let mut state = lock(&shared.state);
-        let (from, items) = state.app.console_completions(&params.text, params.offset);
+        let (from, items) = if params.panel == crate::CONSOLE {
+            state.app.console_completions(&params.text, params.offset)
+        } else if params.editor == "where" {
+            // The condition of a table.
+            state
+                .app
+                .where_completions(&params.panel, &params.text, params.offset)
+        } else {
+            return Ok(Completions::default());
+        };
         Ok(Completions {
             items,
             from: Some(from),

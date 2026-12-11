@@ -270,6 +270,11 @@ impl App {
             // The row of the cursor is marked deleted (a new one goes), and
             // the cursor moves on to the next row.
             GridEvent::Delete => match tab.selected {
+                // A block: all of its rows.
+                Some(_) if tab.editable() && tab.block().is_some() => {
+                    let ((first, _), (last, _)) = tab.block().unwrap_or_default();
+                    self.db_message(DbMsg::DeleteRows(path, first, last))
+                }
                 Some((row, col)) if tab.editable() => {
                     let task = self.db_message(DbMsg::DeleteRow(path.clone(), row));
                     if let Some(tab) = self.db_tabs.get_mut(&path) {
@@ -299,7 +304,17 @@ impl App {
             return Task::none();
         };
         let c = tab.shown_columns().get(col).copied().unwrap_or(col);
-        let picked = self.db_message(DbMsg::Select(path.clone(), row, c));
+        // In the block picked, the block stays, and what is done to a row is
+        // done to all of its rows.
+        let rows = tab
+            .block()
+            .filter(|((r0, c0), (r1, c1))| (*r0..=*r1).contains(&row) && (*c0..=*c1).contains(&c))
+            .map(|((r0, _), (r1, _))| (r0, r1));
+        let picked = match rows {
+            Some(_) => Task::none(),
+            None => self.db_message(DbMsg::Select(path.clone(), row, c)),
+        };
+        let (first, last) = rows.unwrap_or((row, row));
         let p = path.clone();
         let then = match action.trim_start_matches("menu:") {
             "view" => self.db_message(DbMsg::ViewValue(p, row, c)),
@@ -349,8 +364,8 @@ impl App {
             "default" => self.db_message(DbMsg::SetDefault(p, row, c)),
             "pick" => self.db_message(DbMsg::OpenPicker(p, row, c)),
             "add" => self.db_message(DbMsg::AddRow(p)),
-            "delete" => self.db_message(DbMsg::DeleteRow(p, row)),
-            "revert" => self.db_message(DbMsg::RevertRow(p, row)),
+            "delete" => self.db_message(DbMsg::DeleteRows(p, first, last)),
+            "revert" => self.db_message(DbMsg::RevertRows(p, first, last)),
             _ => Task::none(),
         };
         Task::batch([picked, then])
@@ -1510,20 +1525,27 @@ impl App {
                 }
                 Task::none()
             }
-            DbMsg::DeleteRow(path, row) => {
+            DbMsg::DeleteRow(path, row) => self.db_message(DbMsg::DeleteRows(path, row, row)),
+            DbMsg::DeleteRows(path, first, last) => {
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
                     if let (true, Some(page)) = (tab.editable(), tab.page.clone()) {
                         tab.editing = None;
                         let before = tab.pending.rows(&page);
-                        tab.pending.delete(&page, row);
+                        let last = last.min(before.saturating_sub(1));
+                        // From the last: a new row taken out moves those after
+                        // it up.
+                        for row in (first..=last).rev() {
+                            tab.pending.delete(&page, row);
+                        }
                         tab.notice = None;
                         // The next row takes the selection, so that Alt+Delete
                         // again goes down the table instead of jumping to a
-                        // row out of view. A new row is taken out, and the
-                        // next one moves up into its place.
+                        // row out of view. New rows are taken out, and the
+                        // next one moves up into their place.
                         let rows = tab.pending.rows(&page);
                         let col = tab.selected.map_or(0, |(_, c)| c);
-                        let next = if rows < before { row } else { row + 1 };
+                        let kept = (last + 1).saturating_sub(first) - (before - rows);
+                        let next = first + kept;
                         tab.anchor = None;
                         tab.selected = (rows > 0).then(|| (next.min(rows - 1), col));
                         if let Some((next, _)) = tab.selected {
@@ -1533,10 +1555,12 @@ impl App {
                 }
                 Task::none()
             }
-            DbMsg::RevertRow(path, row) => {
+            DbMsg::RevertRows(path, first, last) => {
                 if let Some(tab) = self.db_tabs.get_mut(&path) {
                     if let Some(page) = tab.page.clone() {
-                        tab.pending.revert_row(&page, row);
+                        for row in (first..=last).rev() {
+                            tab.pending.revert_row(&page, row);
+                        }
                     }
                 }
                 Task::none()
@@ -1950,7 +1974,14 @@ impl App {
             }
             DbMsg::RunFile(file) => self.db_run_file(*file),
             DbMsg::FormatSql => {
-                self.db.console.format();
+                // The names of its data source keep their case.
+                let names = self.db.console.connection.map(|c| self.db.known(c));
+                let names = names.map_or_else(Default::default, |known| {
+                    let tables = known.tables.iter().map(|(_, t, _)| t);
+                    let columns = known.columns.values().flatten().map(|(c, _)| c);
+                    tables.chain(columns).map(|n| n.to_lowercase()).collect()
+                });
+                self.db.console.format(&names);
                 self.db.console.completion = None;
                 self.db.console.save();
                 Task::none()
@@ -2141,6 +2172,7 @@ impl App {
                             tasks.push(Task::effect(super::Effect::OpenTab(
                                 crate::ui::PLAN.into(),
                                 title,
+                                None,
                             )));
                         }
                         if let (Some((index, _)), Some(position)) = (&ran.failed, ran.position) {

@@ -315,8 +315,14 @@ impl App {
                 }
             })
             .unwrap_or_default();
+        // The color of its data source.
+        let tint = self
+            .db_tabs
+            .get(&path)
+            .and_then(|t| self.db.connection(t.conn))
+            .and_then(|c| c.color.rgb());
         self.current_file = Some(path);
-        Task::effect(Effect::OpenTab(id, title))
+        Task::effect(Effect::OpenTab(id, title, tint))
     }
 
     pub fn close_path(&mut self, path: PathBuf) -> Task<Message> {
@@ -350,19 +356,59 @@ impl App {
             .nth(offset)
             .map_or(text.len(), |(i, _)| i);
         match crate::database::completion::suggest(text, caret, &known, true) {
-            Some(found) => (
-                text[..found.start].chars().count(),
-                found
-                    .items
-                    .into_iter()
-                    .map(|item| ardoise_plugin::protocol::CompletionItem {
-                        label: item.label,
-                        insert: Some(item.insert),
-                        detail: item.detail,
-                    })
-                    .collect(),
-            ),
+            Some(found) => (text[..found.start].chars().count(), items(found)),
             None => (offset, Vec::new()),
+        }
+    }
+
+    /// What may come at a place (in characters) of the condition of the
+    /// table of the tab drawn in `panel`: its columns, the keywords and the
+    /// functions, as after the WHERE of a SELECT of that table.
+    pub fn where_completions(
+        &self,
+        panel: &str,
+        text: &str,
+        offset: usize,
+    ) -> (usize, Vec<ardoise_plugin::protocol::CompletionItem>) {
+        use crate::database::completion::{quoted, suggest, Known};
+        let tab = self
+            .tab_ids
+            .iter()
+            .find(|(_, id)| *id == panel)
+            .and_then(|(path, _)| self.db_tabs.get(path));
+        let Some((tab, page)) = tab.and_then(|t| Some((t, t.page.as_ref()?))) else {
+            return (offset, Vec::new());
+        };
+        let key = (tab.schema.clone(), tab.table.clone());
+        let known = Known {
+            tables: vec![(
+                key.0.clone(),
+                key.1.clone(),
+                crate::database::protocol::Kind::Table,
+            )],
+            columns: [(
+                key,
+                page.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.kind.clone()))
+                    .collect(),
+            )]
+            .into(),
+            dialect: tab.dialect,
+            ..Known::default()
+        };
+        let head = format!("SELECT * FROM {} WHERE ", quoted(&tab.table, tab.dialect));
+        let caret = text
+            .char_indices()
+            .nth(offset)
+            .map_or(text.len(), |(i, _)| i);
+        let whole = format!("{head}{text}");
+        match suggest(&whole, head.len() + caret, &known, true) {
+            Some(found) if found.start >= head.len() => (
+                text[..found.start - head.len()].chars().count(),
+                items(found),
+            ),
+            _ => (offset, Vec::new()),
         }
     }
 
@@ -370,4 +416,19 @@ impl App {
     pub fn plugin_bottom_yield(&mut self) {
         self.effects.push(Effect::ShowPanel(crate::CONSOLE.into()));
     }
+}
+
+/// The items of the completion, as the editor shows them.
+fn items(
+    found: crate::database::completion::Suggestions,
+) -> Vec<ardoise_plugin::protocol::CompletionItem> {
+    found
+        .items
+        .into_iter()
+        .map(|item| ardoise_plugin::protocol::CompletionItem {
+            label: item.label,
+            insert: Some(item.insert),
+            detail: item.detail,
+        })
+        .collect()
 }

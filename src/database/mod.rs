@@ -170,7 +170,9 @@ pub enum DbMsg {
     /// A cell made NULL, a row marked for deletion, taken back.
     SetNull(PathBuf, usize, usize),
     DeleteRow(PathBuf, usize),
-    RevertRow(PathBuf, usize),
+    /// The rows of a block picked, from the first to the last.
+    DeleteRows(PathBuf, usize, usize),
+    RevertRows(PathBuf, usize, usize),
     RevertAll(PathBuf),
     /// Sends what is pending to the database.
     Commit(PathBuf),
@@ -904,6 +906,20 @@ impl Tint {
         Tint::Purple,
     ];
 
+    /// The color everything of the data source is drawn on (its rows of
+    /// the tree, its tabs, its console), or none.
+    pub fn rgb(self) -> Option<[u8; 3]> {
+        match self {
+            Tint::None => None,
+            Tint::Red => Some([224, 82, 82]),
+            Tint::Orange => Some([230, 140, 60]),
+            Tint::Yellow => Some([215, 185, 60]),
+            Tint::Green => Some([90, 170, 90]),
+            Tint::Blue => Some([70, 130, 220]),
+            Tint::Purple => Some([150, 100, 210]),
+        }
+    }
+
     /// The dot, or nothing.
     pub fn dot(self) -> &'static str {
         match self {
@@ -1035,7 +1051,12 @@ impl Connection {
 
     /// Whether the connection can't be made without asking for a password.
     fn needs_password(&self) -> bool {
-        self.auth == Auth::UserPassword
+        // A database in a file (SQLite, DuckDB) has none.
+        let file = matches!(
+            self.dialect,
+            protocol::Dialect::Sqlite | protocol::Dialect::Duckdb
+        );
+        self.auth == Auth::UserPassword && !file
     }
 
     /// What the driver is given; the secrets come from outside.
@@ -2579,7 +2600,13 @@ impl TableTab {
             .iter()
             .enumerate()
             .map(|(i, column)| {
-                // 7.4 px a character, from the longest of the header and the
+                // The title shows the name and the type side by side: both
+                // count, with the room around them and the sort arrow.
+                let kind = column.kind.chars().count() as f32;
+                let title = column.name.chars().count() as f32 * 7.6
+                    + if kind > 0.0 { 6.0 + kind * 7.0 } else { 0.0 }
+                    + 40.0;
+                // 7.4 px a character of a value, from the longest of the
                 // first rows.
                 let longest = page
                     .rows
@@ -2587,11 +2614,10 @@ impl TableTab {
                     .take(200)
                     .filter_map(|row| row[i].as_deref())
                     .map(|v| v.chars().take(60).count())
-                    .chain([column.name.chars().count(), column.kind.chars().count()])
                     .max()
-                    .unwrap_or(4);
-                // Room for the sort arrow beside the name and the type.
-                let worked = (longest as f32 * 7.4 + 44.0).clamp(80.0, 420.0);
+                    .unwrap_or(0);
+                let value = longest as f32 * 7.4 + 24.0;
+                let worked = title.max(value).clamp(80.0, 420.0);
                 self.custom_widths
                     .get(&column.name)
                     .copied()
@@ -3667,6 +3693,47 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_an_empty_table_is_wide_enough_for_its_name_and_its_type() {
+        let mut tab = TableTab::new(1, "shop".into(), "public".into(), "t".into(), 500);
+        let column = |name: &str, kind: &str| Column {
+            name: name.into(),
+            kind: kind.into(),
+            nullable: true,
+        };
+        tab.set_page(Page {
+            columns: vec![
+                column("double_num", "double precision"),
+                column("customer_id", "INTEGER"),
+            ],
+            rows: vec![],
+            has_more: false,
+            primary_key: vec![],
+            ctids: Vec::new(),
+            truncated: Vec::new(),
+            editable: false,
+            source: None,
+            offset: 0,
+        });
+        // More than the name and the type each alone: the two together.
+        assert!(tab.widths[0] >= (10.0 + 16.0) * 7.0, "{:?}", tab.widths);
+        assert!(tab.widths[1] >= (11.0 + 7.0) * 7.0, "{:?}", tab.widths);
+    }
+
+    #[test]
+    fn a_source_in_a_file_asks_for_no_password() {
+        use protocol::Dialect::*;
+        let needs = |dialect| {
+            Connection {
+                dialect,
+                ..Connection::default()
+            }
+            .needs_password()
+        };
+        assert!(!needs(Sqlite) && !needs(Duckdb));
+        assert!(needs(Postgres) && needs(Mysql));
+    }
+
+    #[test]
     fn a_page_sizes_its_columns_from_its_content() {
         let mut tab = TableTab::new(1, "shop".into(), "public".into(), "t".into(), 500);
         tab.set_page(Page {
@@ -3692,8 +3759,8 @@ mod tests {
             offset: 0,
         });
         assert_eq!(tab.widths.len(), 2);
-        // The type ("integer") is the longest: 7 characters, and the arrow.
-        assert!((tab.widths[0] - 95.8).abs() < 0.01);
+        // The title, "id integer": the name and the type side by side.
+        assert!((tab.widths[0] - (2.0 * 7.6 + 6.0 + 7.0 * 7.0 + 40.0)).abs() < 0.01);
         // Long values are capped.
         assert_eq!(tab.widths[1], 420.0);
         assert!(!tab.loading);

@@ -2816,7 +2816,7 @@ fn a_deleted_row_cannot_be_typed_in() {
     let _ = app.update(Message::Db(DbMsg::DeleteRow(path.clone(), 1)));
     let _ = app.update(Message::Db(DbMsg::Edit(path.clone(), 1, 1)));
     assert!(app.db_tabs[&path].editing.is_none());
-    let _ = app.update(Message::Db(DbMsg::RevertRow(path.clone(), 1)));
+    let _ = app.update(Message::Db(DbMsg::RevertRows(path.clone(), 1, 1)));
     let _ = app.update(Message::Db(DbMsg::Edit(path.clone(), 1, 1)));
     assert!(app.db_tabs[&path].editing.is_some());
 }
@@ -2842,7 +2842,9 @@ fn the_diagram_of_a_schema_opens_and_is_copied_as_mermaid() {
     let (mut effects, mut futures) = (Vec::new(), Vec::new());
     task.split(&mut effects, &mut futures);
     // Its tab opens, with the picture and the Mermaid text.
-    assert!(matches!(&effects[0], crate::task::Effect::OpenTab(id, _) if id == crate::ui::DIAGRAM));
+    assert!(
+        matches!(&effects[0], crate::task::Effect::OpenTab(id, _, _) if id == crate::ui::DIAGRAM)
+    );
     let shown = app.diagram.as_ref().expect("the diagram");
     assert_eq!(shown.title, "s");
     assert_eq!(shown.diagram.tables.len(), 1);
@@ -3045,7 +3047,7 @@ fn the_tables_of_the_tabs_come_back_in_their_tabs_at_the_next_run() {
     let path = next.path_of("table-2").expect("opened in its tab");
     assert_eq!(next.db_tabs[&path].table, "orders");
     assert!(said(task).iter().any(|e| matches!(e,
-        crate::task::Effect::OpenTab(id, title) if id == "table-2" && title == "orders")));
+        crate::task::Effect::OpenTab(id, title, _) if id == "table-2" && title == "orders")));
     assert!(!next.kept_table("table-2"));
     // A new table does not take an id of the last run.
     assert_eq!(open(&mut next, "customers"), "table-4");
@@ -3287,7 +3289,7 @@ fn a_plan_is_asked_in_json_and_shown_as_a_tree_in_its_tab() {
     let (mut effects, mut futures) = (Vec::new(), Vec::new());
     task.split(&mut effects, &mut futures);
     assert!(effects.iter().any(|e| matches!(e,
-        crate::task::Effect::OpenTab(id, title) if id == crate::ui::PLAN && *title == t!("db.plan_measured_title"))));
+        crate::task::Effect::OpenTab(id, title, _) if id == crate::ui::PLAN && *title == t!("db.plan_measured_title"))));
     let plan = app.plan.as_ref().unwrap();
     assert_eq!(plan.plans[0].nodes[0].label, "Seq Scan on items");
     // A step folded, then unfolded.
@@ -3563,4 +3565,99 @@ fn a_small_window_with_one_field_is_typed_in_at_once() {
         String::new(),
     )));
     assert!(focused(&app));
+}
+
+#[test]
+fn the_menu_of_a_cell_in_a_block_does_its_part_to_every_row_of_the_block() {
+    let (mut app, path) = db_app(true);
+    let _ = app.update(Message::Db(DbMsg::AddRow(path.clone())));
+    // Rows 1 to 3: two read, the new one.
+    select(&mut app, &path, (1, 0), (3, 2));
+    let menu = |app: &mut App, action: &str, row, col| {
+        let _ = app.update(Message::Db(DbMsg::GridMenu(
+            path.clone(),
+            action.into(),
+            row,
+            col,
+        )));
+    };
+    menu(&mut app, "menu:delete", 2, 1);
+    let tab = &app.db_tabs[&path];
+    assert!(!tab.pending.is_deleted(0));
+    assert!(tab.pending.is_deleted(1) && tab.pending.is_deleted(2));
+    let page = tab.page.as_ref().unwrap();
+    assert_eq!(tab.pending.rows(page), 3, "the new row is taken out");
+    // Taken back, all of them.
+    select(&mut app, &path, (0, 0), (2, 0));
+    menu(&mut app, "menu:revert", 1, 0);
+    let tab = &app.db_tabs[&path];
+    assert!((0..3).all(|r| !tab.pending.is_deleted(r)));
+    assert_eq!(tab.block(), Some(((0, 0), (2, 0))), "the block stays");
+    // Out of the block, the cell is picked and only its row goes.
+    menu(&mut app, "menu:delete", 2, 2);
+    let tab = &app.db_tabs[&path];
+    assert!(tab.block().is_none());
+    assert!(!tab.pending.is_deleted(0) && !tab.pending.is_deleted(1));
+    assert!(tab.pending.is_deleted(2));
+    // Alt+Delete on a block: its rows.
+    let _ = app.update(Message::Db(DbMsg::RevertAll(path.clone())));
+    select(&mut app, &path, (0, 1), (1, 1));
+    grid(&mut app, &path, GridEvent::Delete);
+    let tab = &app.db_tabs[&path];
+    assert!(tab.pending.is_deleted(0) && tab.pending.is_deleted(1));
+    assert!(!tab.pending.is_deleted(2));
+}
+
+#[test]
+fn the_condition_of_a_table_completes_its_columns() {
+    let (app, path) = db_app(true);
+    let panel = app.tab_ids[&path].clone();
+    let (from, items) = app.where_completions(&panel, "id > 1 AND la", 13);
+    assert_eq!(from, 11);
+    assert_eq!(items[0].label, "label");
+    assert_eq!(items[0].insert.as_deref(), Some("label"));
+    // Keywords too; Ctrl+Space after an operator gives the columns; nothing
+    // in another panel.
+    let (_, items) = app.where_completions(&panel, "label IS NO", 11);
+    assert!(items.iter().any(|i| i.label == "NOT"));
+    let (from, items) = app.where_completions(&panel, "id = ", 5);
+    assert_eq!(from, 5);
+    assert!(items.iter().any(|i| i.label == "due"));
+    assert!(app.where_completions("elsewhere", "la", 2).1.is_empty());
+}
+
+#[test]
+fn a_data_source_with_a_color_draws_its_tabs_and_its_console_on_it() {
+    use crate::database::Tint;
+    let (mut app, path) = db_app(true);
+    let conn = app.db_tabs[&path].conn;
+    let said = |task: crate::task::Task<Message>| {
+        let (mut effects, mut futures) = (Vec::new(), Vec::new());
+        task.split(&mut effects, &mut futures);
+        effects
+    };
+    let tint = |app: &mut App| {
+        let task = app.activate(path.clone());
+        said(task).into_iter().find_map(|e| match e {
+            crate::task::Effect::OpenTab(_, _, tint) => Some(tint),
+            _ => None,
+        })
+    };
+    assert_eq!(tint(&mut app), Some(None));
+    app.db
+        .connections
+        .iter_mut()
+        .find(|c| c.id == conn)
+        .unwrap()
+        .color = Tint::Blue;
+    assert_eq!(tint(&mut app), Some(Tint::Blue.rgb()));
+    // The console of that data source too.
+    app.db.console.connection = Some(conn);
+    let mut ui = crate::ui::Ui::new(true);
+    let json = serde_json::to_value(crate::ui::console::view(&mut ui, &app)).unwrap();
+    let blue = serde_json::json!(Tint::Blue.rgb().unwrap());
+    assert!(
+        json.to_string().contains(&format!("\"tint\":{blue}")),
+        "{json}"
+    );
 }
