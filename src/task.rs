@@ -12,7 +12,8 @@ type Boxed<M> = Pin<Box<dyn Future<Output = Option<M>> + Send>>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     /// Opens (or brings to the front) a tab of the plugin: its id, its title.
-    OpenTab(String, String),
+    /// A tab: its id, its title, the color it is drawn on.
+    OpenTab(String, String, Option<[u8; 3]>),
     CloseTab(String),
     Copy(String),
     /// Says something: the text, and whether it is an error.

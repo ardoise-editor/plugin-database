@@ -1,0 +1,45 @@
+# A MySQL and a MariaDB to try the plugin on, and to run its live tests against:
+#   docker compose -f dev/mysql/compose.yml up -d
+# Both are filled the first time by seed.sql; `down -v` throws the data away
+# and the next `up` fills them again.
+name: ardoise-db-test-mysql
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_DATABASE: shop
+      MYSQL_USER: dev
+      MYSQL_PASSWORD: secret
+    # This machine only.
+    ports: ["127.0.0.1:53306:3306"]
+    volumes:
+      - ./seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+      - mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -psecret --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+  mariadb:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: secret
+      MARIADB_DATABASE: shop
+      MARIADB_USER: dev
+      MARIADB_PASSWORD: secret
+    ports: ["127.0.0.1:53307:3306"]
+    volumes:
+      - ./seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+      - mariadb:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+
+volumes:
+  mysql:
+  mariadb:

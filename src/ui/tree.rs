@@ -1,10 +1,9 @@
 //! The Database panel of the sidebar: the data sources, their databases,
 //! schemas, tables (and what a table is made of), functions, sequences and
-//! types; under the tree, what can be done to the node picked.
+//! types, each with its right-click menu.
 
 use ardoise_plugin::ui::{
-    column, fill, row, scroll, separator, text, tree, ButtonStyle, MenuItem, Node, TextStyle,
-    TreeItem,
+    column, fill, row, scroll, text, tree, ButtonStyle, MenuItem, Node, TextStyle, TreeItem,
 };
 
 use super::Ui;
@@ -50,7 +49,6 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
     let filtering = !needle.is_empty();
     let hit = |name: &str| !filtering || name.to_lowercase().contains(&needle);
     let is_open = |key: &str| filtering || state.open.contains(key);
-    let picked = state.tree_picked.clone();
     // What stands at the top: a data source, or the folder of a group (its
     // place in `folders`).
     let mut slots: Vec<Result<TreeItem, usize>> = Vec::new();
@@ -310,7 +308,11 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
             .icon("⛃")
             .menu(menu(ui, &Picked::Connection(id), connection.dialect));
         ui.on_toggle(&line, DbMsg::Toggle(key.clone()));
-        let item = line.expandable().expanded(open).children(children);
+        let mut item = line.expandable().expanded(open).children(children);
+        // Everything of a data source with a color is drawn on it.
+        if let Some(tint) = connection.color.rgb() {
+            item = item.tint(tint);
+        }
         // A data source of a group goes into the folder of that name.
         let group = connection.group.trim();
         if group.is_empty() {
@@ -345,25 +347,20 @@ pub fn view(ui: &mut Ui, app: &App) -> Node {
         t!("db.tree_filter"),
         DbMsg::TreeFilter,
     );
-    let mut body = vec![
+    let body = vec![
         row(header).spacing(4.0),
         filter,
         scroll(tree("tree", roots)),
     ];
-    if let Some(picked) = &picked {
-        body.push(separator());
-        body.push(bar(ui, app, picked));
-    }
     column(body).spacing(6.0).padding(8.0)
 }
 
-/// One thing that can be done to a node of the tree: in its right-click
-/// menu, and in the bar under the tree when `bar`.
+/// One thing that can be done to a node of the tree, in its right-click
+/// menu.
 struct Action {
     label: String,
     icon: Option<&'static str>,
     danger: bool,
-    bar: bool,
     msg: DbMsg,
 }
 
@@ -372,18 +369,11 @@ fn action(label: impl ToString, icon: Option<&'static str>, msg: DbMsg) -> Actio
         label: label.to_string(),
         icon,
         danger: false,
-        bar: false,
         msg,
     }
 }
 
 impl Action {
-    /// Also a picto of the bar.
-    fn bar(mut self) -> Self {
-        self.bar = true;
-        self
-    }
-
     /// What cannot be undone: in red, in the last group.
     fn danger(mut self) -> Self {
         self.danger = true;
@@ -392,8 +382,7 @@ impl Action {
 }
 
 /// What can be done to a node, in groups: the menu draws a line between two
-/// groups, and the bar shows those marked for it. Both come from here, so
-/// they never say different things.
+/// groups.
 fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
     // SQLite makes no schema (another file is attached instead).
     let schemas = dialect != Dialect::Sqlite;
@@ -453,22 +442,20 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
         }
         Picked::Connection(id) => vec![
             vec![
-                action(t!("db.refresh"), Some("refresh-cw"), DbMsg::Reload(id)).bar(),
+                action(t!("db.refresh"), Some("refresh-cw"), DbMsg::Reload(id)),
                 action(
                     t!("db.console"),
                     Some("terminal"),
                     DbMsg::ConsoleConnection(id),
-                )
-                .bar(),
+                ),
             ],
             vec![
                 action(
                     t!("db.edit_source"),
                     Some("pencil"),
                     DbMsg::OpenDialog(Some(id)),
-                )
-                .bar(),
-                action(t!("db.duplicate"), Some("copy"), DbMsg::Duplicate(id)).bar(),
+                ),
+                action(t!("db.duplicate"), Some("copy"), DbMsg::Duplicate(id)),
             ],
         ],
         Picked::Database(id, database) => vec![
@@ -479,7 +466,6 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                         Some("plus"),
                         DbMsg::NewSchema(id, database.clone()),
                     )
-                    .bar()
                 })
                 .into_iter()
                 .collect(),
@@ -493,22 +479,19 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                     t!("db.health_short"),
                     Some("heart-pulse"),
                     DbMsg::OpenHealth(id, database.clone()),
-                )
-                .bar(),
+                ),
             ],
             vec![
                 action(
                     t!("db.backup"),
                     Some("archive"),
                     DbMsg::BackupOpen(id, database.clone(), String::new(), String::new(), false),
-                )
-                .bar(),
+                ),
                 action(
                     t!("db.restore_short"),
                     Some("archive-restore"),
                     DbMsg::BackupOpen(id, database, String::new(), String::new(), true),
-                )
-                .bar(),
+                ),
             ],
         ],
         Picked::Schema(id, database, schema) => vec![
@@ -516,8 +499,7 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                 t!("db.new_table"),
                 Some("plus"),
                 DbMsg::NewTable(id, database.clone(), schema.clone()),
-            )
-            .bar()]
+            )]
             .into_iter()
             .chain(schemas.then(|| {
                 action(
@@ -532,8 +514,7 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                     t!("db.diagram_short"),
                     Some("git-fork"),
                     DbMsg::ShowDiagram(id, database.clone(), schema.clone()),
-                )
-                .bar(),
+                ),
                 action(
                     t!("db.compare"),
                     Some("git-compare"),
@@ -548,22 +529,19 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                     t!("db.health_short"),
                     Some("heart-pulse"),
                     DbMsg::OpenHealth(id, database.clone()),
-                )
-                .bar(),
+                ),
             ],
             vec![
                 action(
                     t!("db.backup"),
                     Some("archive"),
                     DbMsg::BackupOpen(id, database.clone(), schema.clone(), String::new(), false),
-                )
-                .bar(),
+                ),
                 action(
                     t!("db.restore_short"),
                     Some("archive-restore"),
                     DbMsg::BackupOpen(id, database, schema, String::new(), true),
-                )
-                .bar(),
+                ),
             ],
         ],
         Picked::Table(a, b, c, d, kind) => {
@@ -604,8 +582,7 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                             t!("db.show_definition"),
                             Some("code-xml"),
                             DbMsg::ShowDefinition(a, b, c, d, kind),
-                        )
-                        .bar(),
+                        ),
                     ],
                     vec![new_query, copy_name],
                     vec![drop],
@@ -618,14 +595,12 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                         t!("db.table_modify"),
                         Some("pencil"),
                         DbMsg::OpenDesigner(a, b.clone(), c.clone(), d.clone()),
-                    )
-                    .bar(),
+                    ),
                     action(
                         t!("db.table_ddl"),
                         Some("code-xml"),
                         DbMsg::ShowDdl(a, b.clone(), c.clone(), d.clone()),
-                    )
-                    .bar(),
+                    ),
                 ],
                 vec![
                     new_query,
@@ -646,8 +621,7 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                         t!("db.import"),
                         Some("upload"),
                         DbMsg::ImportOpen(a, b.clone(), c.clone(), d.clone()),
-                    )
-                    .bar(),
+                    ),
                     action(
                         t!("db.seed"),
                         Some("sparkles"),
@@ -659,14 +633,12 @@ fn groups(picked: &Picked, dialect: Dialect) -> Vec<Vec<Action>> {
                         t!("db.copy_table"),
                         Some("copy"),
                         DbMsg::CopyOpen(a, b.clone(), c.clone(), d.clone()),
-                    )
-                    .bar(),
+                    ),
                     action(
                         t!("db.backup"),
                         Some("archive"),
                         DbMsg::BackupOpen(a, b.clone(), c.clone(), d.clone(), false),
-                    )
-                    .bar(),
+                    ),
                 ],
                 vec![
                     action(
@@ -715,47 +687,6 @@ fn menu_from(ui: &mut Ui, groups: Vec<Vec<Action>>) -> Vec<MenuItem> {
         }
         item
     })
-}
-
-/// Under the tree, for the node picked: its name, the pictos of what is
-/// done most, and where the rest is.
-fn bar(ui: &mut Ui, app: &App, picked: &Picked) -> Node {
-    let label = |id: u64| {
-        app.db
-            .connections
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| c.label())
-            .unwrap_or_default()
-    };
-    let name = match picked {
-        Picked::Connection(id) => label(*id),
-        Picked::Database(id, database) => format!("{} · {database}", label(*id)),
-        Picked::Schema(_, _, schema) => schema.clone(),
-        Picked::Table(_, _, schema, table, _)
-        | Picked::Sequence(_, _, schema, table)
-        | Picked::Type(_, _, schema, table) => format!("{schema}.{table}"),
-        Picked::Routine(_, _, schema, name, args, _) => format!("{schema}.{name}({args})"),
-    };
-    let id = match picked {
-        Picked::Connection(id)
-        | Picked::Database(id, ..)
-        | Picked::Schema(id, ..)
-        | Picked::Table(id, ..)
-        | Picked::Routine(id, ..)
-        | Picked::Sequence(id, ..)
-        | Picked::Type(id, ..) => *id,
-    };
-    let dialect = app.db.connection(id).map(|c| c.dialect).unwrap_or_default();
-    let mut tools: Vec<Node> = groups(picked, dialect)
-        .into_iter()
-        .flatten()
-        .filter(|a| a.bar)
-        .map(|a| ui.icon_tool(a.icon.unwrap_or("ellipsis"), a.label, a.msg))
-        .collect();
-    tools.push(fill());
-    tools.push(text(t!("db.tree_hint").to_string()).style(TextStyle::Muted));
-    column([text(name).style(TextStyle::Mono), row(tools).spacing(2.0)]).spacing(4.0)
 }
 
 /// A trigger as the tree says it: its name, and when it fires (`BEFORE
@@ -909,6 +840,31 @@ mod tests {
             assert!(made(picked, Dialect::Mysql));
             assert!(!made(picked, Dialect::Sqlite));
         }
+    }
+
+    #[test]
+    fn a_data_source_with_a_color_draws_all_its_rows_on_it() {
+        let (mut app, id) = app();
+        let mut ui = Ui::new(true);
+        let json = serde_json::to_value(view(&mut ui, &app))
+            .unwrap()
+            .to_string();
+        assert!(!json.contains("\"tint\""));
+        app.db
+            .connections
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .color = crate::database::Tint::Green;
+        let mut ui = Ui::new(true);
+        let json = serde_json::to_value(view(&mut ui, &app))
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            json.matches("\"tint\":[90,170,90]").count(),
+            1,
+            "the row of the source, its rows under it inherit"
+        );
     }
 
     /// A data source `shop` open on its schema `public`: a table `items`,
@@ -1201,48 +1157,5 @@ mod tests {
             picked(&ui, source, &source.menu[0]),
             DbMsg::Reload(i) if i == id
         ));
-    }
-
-    #[test]
-    fn the_bar_shows_the_name_and_pictos_and_nothing_that_deletes() {
-        let (mut app, id) = app();
-        app.db.tree_picked = Some(Picked::Table(
-            id,
-            "shop".into(),
-            "public".into(),
-            "items".into(),
-            Kind::Table,
-        ));
-        let mut ui = Ui::new(true);
-        let json = serde_json::to_value(view(&mut ui, &app))
-            .unwrap()
-            .to_string();
-        assert!(json.contains("\"public.items\""));
-        assert!(json.contains(&t!("db.tree_hint").to_string()));
-        let mut buttons = Vec::new();
-        buttons_of(&view(&mut Ui::new(true), &app), &mut buttons);
-        assert!(buttons.contains(&t!("db.table_modify").to_string()));
-        // These are in the menu of the row only.
-        for gone in [
-            t!("db.table_empty"),
-            t!("db.table_drop"),
-            t!("db.table_open"),
-            t!("db.table_structure"),
-            t!("db.seed"),
-        ] {
-            assert!(!buttons.contains(&gone.to_string()), "{gone}");
-        }
-    }
-
-    /// The labels of the buttons of a render.
-    fn buttons_of(node: &Node, out: &mut Vec<String>) {
-        match node {
-            Node::Button { label, .. } => out.push(label.clone()),
-            Node::Column { children, .. } | Node::Row { children, .. } => {
-                children.iter().for_each(|c| buttons_of(c, out))
-            }
-            Node::Scroll { child, .. } => buttons_of(child, out),
-            _ => {}
-        }
     }
 }

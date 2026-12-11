@@ -68,6 +68,18 @@ pub(crate) fn menu(tab: &TableTab) -> Vec<MenuItem> {
             ("hide", t!("db.hide_column"), Some("eye-off"), true),
         ],
     ];
+    // A block of several rows: what is done to a row is done to all of them.
+    let rows = tab
+        .block()
+        .map_or(1, |((first, _), (last, _))| last - first + 1);
+    let (revert, delete) = if rows > 1 {
+        (
+            t!("db.rows_revert", n = rows),
+            t!("db.rows_delete", n = rows),
+        )
+    } else {
+        (t!("db.row_revert"), t!("db.row_delete"))
+    };
     if editable {
         groups.extend([
             vec![
@@ -78,8 +90,8 @@ pub(crate) fn menu(tab: &TableTab) -> Vec<MenuItem> {
             ],
             vec![
                 ("add", t!("db.row_add"), Some("plus"), true),
-                ("revert", t!("db.row_revert"), Some("undo-2"), true),
-                ("delete", t!("db.row_delete"), Some("trash-2"), true),
+                ("revert", revert, Some("undo-2"), true),
+                ("delete", delete, Some("trash-2"), true),
             ],
         ]);
     }
@@ -307,7 +319,7 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
     }
     bar.push(
         ui.button_if("⟳", (!tab.loading).then(|| DbMsg::Refresh(owned())))
-            .tooltip(t!("db.reload_rows").to_string()),
+            .tooltip(t!("db.refresh").to_string()),
     );
     if tab.loading && tab.stop.is_some() {
         bar.push(
@@ -355,9 +367,13 @@ pub fn view(ui: &mut Ui, path: &Path, tab: &TableTab) -> Node {
     page.extend(waiting);
     if !is_query {
         let p = owned();
-        let filter = ui.input("where", &tab.filter_text, t!("db.where_hint"), move |t| {
-            DbMsg::Filter(p.clone(), t)
-        });
+        // A field of SQL: the columns of the table come as one types.
+        let filter = ui
+            .editor("where", &tab.filter_text, "sql", move |t| {
+                DbMsg::Filter(p.clone(), t)
+            })
+            .with_completion()
+            .one_line(t!("db.where_hint"));
         let filter = ui.submit(filter, DbMsg::ApplyFilter(owned()));
         let p = owned();
         let search = ui.input("search", &tab.search_text, t!("db.search_hint"), move |t| {

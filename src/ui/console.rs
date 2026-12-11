@@ -109,6 +109,14 @@ fn queries(ui: &mut Ui, app: &App) -> Node {
         // always in sight, however low the console.
         // The statement "Run" would run is framed by the editor.
         .regions(c.statement_regions());
+    // On the color of its data source, as its tree and its tabs.
+    if let Some(tint) = c
+        .connection
+        .and_then(|id| state.connection(id))
+        .and_then(|conn| conn.color.rgb())
+    {
+        editor = editor.tinted(tint);
+    }
     // A statement just written at the end: the cursor goes to it, in sight.
     if let Some(line) = c.reveal {
         let at = ardoise_plugin::ui::EditorPos { line, column: 0 };

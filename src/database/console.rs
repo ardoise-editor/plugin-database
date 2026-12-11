@@ -382,11 +382,32 @@ fn queries_file() -> Option<PathBuf> {
 
 /// A text of SQL, laid out: keywords in capitals, a clause by line, the
 /// statements one blank line apart.
-pub fn format_sql(sql: &str) -> String {
+/// Lays SQL out, its keywords in capitals. `names` (in small letters): the
+/// tables and columns of the data source, which stay as they are written
+/// though sqlformat takes many of them for keywords (`status`, `name`), as
+/// does a name after a dot. A keyword of SQL is one even when a column is
+/// named so (`select`).
+pub fn format_sql(sql: &str, names: &std::collections::HashSet<String>) -> String {
+    let mut kept = Vec::new();
+    let mut after_dot = false;
+    let mut at = 0;
+    for (i, c) in sql.char_indices().chain([(sql.len(), ' ')]) {
+        if c.is_alphanumeric() || c == '_' {
+            continue;
+        }
+        let word = &sql[at..i];
+        let named = names.contains(&word.to_lowercase()) && !super::completion::is_keyword(word);
+        if !word.is_empty() && (after_dot || named) {
+            kept.push(word);
+        }
+        after_dot = c == '.';
+        at = i + c.len_utf8();
+    }
     let options = sqlformat::FormatOptions {
         indent: sqlformat::Indent::Spaces(2),
         uppercase: Some(true),
         lines_between_queries: 2,
+        ignore_case_convert: Some(kept),
         ..sqlformat::FormatOptions::default()
     };
     sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
@@ -479,18 +500,19 @@ impl Console {
     }
 
     /// Lays out the selection, or all the queries when nothing is selected.
-    pub fn format(&mut self) {
+    pub fn format(&mut self, names: &std::collections::HashSet<String>) {
         use text_editor::{Action, Edit};
         match self.editor.selection().filter(|s| !s.trim().is_empty()) {
             Some(selection) => {
-                let text = format_sql(&selection);
+                let text = format_sql(&selection, names);
                 self.editor
                     .perform(Action::Edit(Edit::Paste(std::sync::Arc::new(text))));
             }
             None => {
                 let text = self.editor.text();
                 if !text.trim().is_empty() {
-                    self.editor = text_editor::Content::with_text(format_sql(&text).trim_end());
+                    self.editor =
+                        text_editor::Content::with_text(format_sql(&text, names).trim_end());
                 }
             }
         }
@@ -1123,11 +1145,22 @@ mod tests {
 
     #[test]
     fn the_sql_is_laid_out_with_capitals_and_a_clause_by_line() {
-        let out = format_sql("select a,b from t where a=1 and b<2; select 2");
+        let none = Default::default();
+        let out = format_sql("select a,b from t where a=1 and b<2; select 2", &none);
         assert!(out.contains("SELECT\n  a,\n  b\nFROM\n  t\nWHERE"), "{out}");
         assert!(out.contains(";\n\nSELECT"), "{out}");
         // A text already laid out stays as it is.
-        assert_eq!(format_sql(&out).trim_end(), out.trim_end());
+        assert_eq!(format_sql(&out, &none).trim_end(), out.trim_end());
+        // A column named as a keyword stays a name, a name after a dot too.
+        let names = ["status".to_string(), "select".to_string()].into();
+        let out = format_sql("select o.name from orders o where status='new'", &names);
+        assert!(
+            out.starts_with("SELECT") && out.contains("o.name\nFROM"),
+            "{out}"
+        );
+        assert!(out.contains("WHERE\n  status = 'new'"), "{out}");
+        let out = format_sql("select name from t where status=1", &none);
+        assert!(out.contains("STATUS"), "{out}");
     }
 
     #[test]
@@ -1135,13 +1168,14 @@ mod tests {
         use text_editor::{Action, Motion};
         let mut console = Console::load();
         console.editor = text_editor::Content::with_text("select 1;\nselect 2");
-        console.format();
+        let none = Default::default();
+        console.format(&none);
         assert!(console.editor.text().starts_with("SELECT\n  1;"));
         console.editor = text_editor::Content::with_text("select 1;\nselect 2");
         console.editor.perform(Action::Select(Motion::Right));
         console.editor.perform(Action::Select(Motion::Right));
         // Only `se` is selected: it is laid out, the rest is left alone.
-        console.format();
+        console.format(&none);
         assert!(console.editor.text().ends_with("select 2"));
     }
 
